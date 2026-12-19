@@ -1,0 +1,102 @@
+# 文本转有声书 · Text to Audiobook
+
+**把一篇文本拆成章节，排队生成音频，最后下载一本有声书。** Python 服务保存任务和进度，网页界面与 Java 17 客户端都能提交、查询和导出任务。
+
+默认的 `demo-tone` 只生成短提示音，用它就能检查分章、排队和下载。无需 GPU、模型、付费接口或额外 Python 包。要生成人声，请另看[模型接入](docs/providers.md)。
+
+仓库名为 `text-to-audiobook`。为兼容已有脚本，Java 包名、`SuisenClient`、`suisen.jar`、`SUISEN_*` 环境变量及会话 Cookie 沿用原标识，命令和 API 不变。
+
+## 第一次运行 · Windows 浏览器演示
+
+1. 准备 Python 3.12。将源码解压到新文件夹，进入能看到 `README.md`、`app` 和 `examples` 的那一层。在资源管理器地址栏输入 `powershell`，回车。
+2. 逐行执行下方命令。如果系统找不到 `python`，安装 Python 3.12 后重新打开终端，或用已安装的 `py -3.12` 代替 `python`。
+
+```powershell
+python --version
+python app/server.py --open
+```
+
+3. 保留终端窗口。浏览器没有打开时，访问[本机页面](http://127.0.0.1:8796/)，按提示输入终端显示的访问令牌。请勿分享令牌或带令牌的网址。
+4. 在「有声书工坊」点「导入 TXT / MD」，选择 [examples/story.txt](examples/story.txt)。使用「离线演示 · 提示音（非人声）」，点「预览分段」，再点「加入生成队列」。
+5. 完成后下载并解压 ZIP。应看到两份章节 WAV 和 `原文.txt`。听到提示音就符合预期。用完后回到启动窗口按 Ctrl+C 停止服务。
+
+## 可选 · 用 Java 提交和导出
+
+准备 JDK 17 和 Maven 3.9，首次构建需联网下载依赖。保持上面的服务运行，在同一目录再打开一个 PowerShell 窗口。先确认 `mvn -v` 显示 Java 17，再确认构建输出 `BUILD SUCCESS`。
+
+```powershell
+mvn -v
+mvn -f java-client/pom.xml verify
+```
+
+逐行执行。第一行会等待输入，请只粘贴启动窗口中「访问令牌」后面的值。令牌会显示在本机屏幕上。提交成功后应看到一个 32 位任务 ID；若提交报错，先停止并检查令牌和服务地址。
+
+```powershell
+$env:SUISEN_TOKEN = Read-Host "Token"
+$env:SUISEN_PROFILE = "demo-tone"
+$env:SUISEN_URL = "http://127.0.0.1:8796"
+$jobId = java -jar java-client/target/suisen.jar submit examples/story.txt zh book-demo-1
+$jobId
+java -jar java-client/target/suisen.jar status $jobId
+java -jar java-client/target/suisen.jar export $jobId story.zip
+Remove-Item Env:SUISEN_TOKEN
+```
+
+当前目录会出现 `story.zip`。已有同名文件时，请更换输出名，客户端不会覆盖文件。重做演示前需重新输入令牌。
+
+`submit` 返回后无需保持终端连接。`export` 等到服务端完成归档，再流式下载。长任务也支持 `pause`、`resume` 和 `cancel`。同一个提交键重复提交同一请求会返回原任务；相同键和不同请求返回 HTTP 409。想重新生成，请换键。
+
+可选环境变量：`SUISEN_PROFILE` 指定语音连接 ID，`SUISEN_URL` 指定服务地址。Java 客户端默认访问 `http://127.0.0.1:8796`，非回环地址要求 HTTPS。
+
+## 分工与边界
+
+```mermaid
+flowchart LR
+  CLI["Java SDK / CLI"] -->|异步提交、轮询、下载| API
+  UI["网页界面"] --> API["Python HTTP API"]
+  API --> D{"幂等键 + 请求摘要"}
+  D -->|新请求| Q["分段优先队列"]
+  D -->|重复| S["已有任务"]
+  Q --> W["单工作线程"]
+  W --> T["演示 / HTTP / 本地推理"]
+  T --> F["段落 WAV 与检查点"]
+  F -->|还有下一段| Q
+  F -->|全部完成| Z["章节 WAV + ZIP64"]
+```
+
+| 入口 | 负责什么 |
+| --- | --- |
+| [Java SDK](java-client/src/main/java/io/github/rxy13/suisen/SuisenClient.java) | 提交键、类型化任务状态、有限退避、等待截止时间、临时文件下载与 ZIP 检查 |
+| [任务引擎](app/core.py) | 中文/英文分章、短试听优先、并发去重、已完成段落复用、重启恢复、归档 |
+| [模型适配](app/adapters.py) | 演示提示音、语音接口、自选翻译、本地 CustomVoice、规范化为单声道 24 kHz PCM16 |
+| [HTTP 服务](app/server.py) | Bearer/浏览器会话鉴权、任务 API、音频 Range 请求与下载 |
+| [前端](web/) | 文本导入、模型连接管理、项目进度和试听，无需构建工具 |
+
+### 为什么不让客户端等一条长 HTTP 请求？
+
+语音生成可能比调用方的读超时更久。服务端先落盘并返回 `202`，调用方拿任务 ID 查询。连接断开并不等于任务失败。生成完最后一段后仍有 `merging` 状态，客户端不会把 `done == total` 误当成文件已经可用。
+
+单机单进程设计：进程内锁负责提交去重，磁盘保存任务与进度。重启后未结束任务转为暂停，由用户决定是否继续。**这不是分布式队列，也不保证外部模型只被调用一次**。更多取舍见[设计说明](docs/design.md)。
+
+## 测试
+
+在项目根目录按顺序运行。最后一项会自行启动临时服务，用刚打包的 JAR 验证示例，无需手动提供令牌。
+
+本次在 Linux、Python 3.12、JDK 17 和 Maven 3.9 环境验证了 7 项 Python 测试、14 项 Java 测试和提示音模式的命令行联调。未在 Windows 实机、真实模型、GPU 或外部语音服务上验证。
+
+```bash
+python -m unittest discover -s tests -v
+mvn -f java-client/pom.xml verify
+python tests/java_e2e.py
+```
+
+- 12 次并发同键提交只创建一个任务；改变正文会被拒绝，重启后仍可查到原任务。
+- 暂停后重启服务，续做时校验已完成段落没有重写。
+- 542,400 字符的合成测试文本分为 3,300 段，核对正文拼接结果。**该数字是分段测试，不是整本语音合成吞吐量。**
+- Java 端测试包括 503 退避、401 不重试、非幂等写入不自动重放、超时与损坏归档。跨语言测试启动临时 Python 服务，调用 Java CLI 两次提交并下载同一个两章测试包。
+
+## 运行注意
+
+这是面向可信单用户的本地工具。默认仅监听回环地址，持有令牌即可管理连接和读取任务。`data/` 中含明文配置、密钥、正文和生成结果，不能公开。不要将 HTTP 端口直接暴露到公网。远程访问请使用受保护的 HTTPS 入口。
+
+项目尚未指定整体许可证。仓库不含模型权重、训练数据或音色授权。可选引擎补丁来自 HaujetZhao 的 Qwen3-TTS-GGUF，见[上游版本与接入方式](docs/providers.md)和[引擎许可及版权声明](extras/LICENSE.engine)。该声明仅适用于对应的上游内容。
