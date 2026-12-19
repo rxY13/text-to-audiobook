@@ -1,0 +1,26 @@
+--- a/inference/engine.py
++++ b/inference/engine.py
+@@ -17,7 +17,7 @@
+     """
+     Qwen3-TTS 引擎：资源池与 Stream 工厂。
+     """
+-    def __init__(self, model_dir="model", onnx_provider="CUDA", llm_use_gpu=True, chunk_size=12, verbose=True, subprocess_decoder=True, load_llm=True):
++    def __init__(self, model_dir="model", onnx_provider="CUDA", llm_use_gpu=True, chunk_size=12, verbose=True, subprocess_decoder=True, load_llm=True, base_dir=None):
+         import time
+         import numpy as np
+         from tokenizers import Tokenizer
+@@ -37,6 +37,14 @@
+             "tokenizer": self.model_dir / 'tokenizer.json',
+         }
+         
++        # Split-bundle resolution: trained weights/embeddings stay in model_dir;
++        # common decoder/tokenizer may live in a separately selected base_dir.
++        if base_dir is not None:
++            base_path = Path(base_dir)
++            for key, path in self.paths.items():
++                if not path.exists():
++                    self.paths[key] = base_path / path.name
++
+         # 核心文件预检（LLM 权重仅推理需要，纯编码/解码工具链可跳过）
+         needed = ["decoder_onnx", "tokenizer"]
+         if load_llm:

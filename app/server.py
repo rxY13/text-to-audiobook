@@ -1,0 +1,269 @@
+"""Text to Audiobook: local-first UI + authenticated TTS/async APIs, standard-library HTTP server."""
+from pathlib import Path
+import argparse
+import hmac
+from http import cookies
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import mimetypes
+import os
+import socket
+import sys
+import threading
+import time
+import urllib.parse
+import webbrowser
+from core import HOME, Settings, Jobs, split_book, IdempotencyConflict
+
+VERSION = '0.1.0'
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = 'TextToAudiobook/' + VERSION
+
+    def log_message(self, format, *args):
+        # Do not log full URLs, query tokens, input books, keys or cloud responses.
+        pass
+
+    def send_json(self, code, value, extra=None):
+        data = json.dumps(value, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header('Content-Type', 'application/json; charset=utf-8')
+        self.send_header('Content-Length', str(len(data)))
+        self.send_header('Cache-Control', 'no-store')
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def send_file(self, p, download=False):
+        size = p.stat().st_size
+        start, end, code = 0, size - 1, 200
+        rg = self.headers.get('Range', '')
+        if rg.startswith('bytes=') and ',' not in rg:
+            spec = rg[6:].split('-', 1)
+            if spec[0]:
+                start = int(spec[0])
+                end = min(end, int(spec[1])) if spec[1] else end
+            else:
+                start = max(0, size - int(spec[1]))
+            if start > end or start < 0:
+                self.send_json(416, {'error': '无效Range'})
+                return
+            code = 206
+        self.send_response(code)
+        self.send_header('Content-Type', mimetypes.guess_type(p.name)[0] or 'application/octet-stream')
+        self.send_header('Content-Length', str(end - start + 1))
+        self.send_header('Accept-Ranges', 'bytes')
+        self.send_header('Cache-Control', 'no-store' if 'jobs' in p.parts else 'no-cache')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        if code == 206:
+            self.send_header('Content-Range', f'bytes {start}-{end}/{size}')
+        if download:
+            self.send_header('Content-Disposition', "attachment; filename*=UTF-8''" + urllib.parse.quote(p.name))
+        self.end_headers()
+        with p.open('rb') as f:
+            f.seek(start)
+            remaining = end - start + 1
+            while remaining > 0:
+                data = f.read(min(262144, remaining))
+                if not data:
+                    break
+                self.wfile.write(data)
+                remaining -= len(data)
+
+    def authenticated(self, query):
+        supplied = self.headers.get('Authorization', '')
+        token = supplied[7:] if supplied.startswith('Bearer ') else ''
+        if not token:
+            try:
+                c = cookies.SimpleCookie(self.headers.get('Cookie', ''))
+                token = c['suisen_session'].value if 'suisen_session' in c else ''
+            except cookies.CookieError:
+                token = ''
+        return bool(token) and hmac.compare_digest(token.encode(), self.server.settings.value['token'].encode())
+
+    def read_body(self):
+        length = int(self.headers.get('Content-Length', '0'))
+        if length < 0 or length > 24 * 1024 * 1024:
+            raise ValueError('请求体超过24MB，请分卷导入')
+        raw = self.rfile.read(length)
+        value = json.loads(raw.decode('utf-8')) if raw else {}
+        if not isinstance(value, dict):
+            raise ValueError('JSON body must be an object')
+        return value
+
+    def do_GET(self):
+        self.dispatch('GET')
+
+    def do_POST(self):
+        self.dispatch('POST')
+
+    def dispatch(self, method):
+        try:
+            self.route(method)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except KeyError:
+            self.send_json(404, {'error': '记录不存在'})
+        except IdempotencyConflict as e:
+            self.send_json(409, {'error': str(e)})
+        except (ValueError, TypeError, json.JSONDecodeError) as e:
+            self.send_json(400, {'error': str(e)[:400]})
+        except Exception as e:
+            self.send_json(500, {'error': str(e)[:400]})
+
+    def route(self, method):
+        url = urllib.parse.urlsplit(self.path)
+        path = url.path
+        query = {k: v[-1] for k, v in urllib.parse.parse_qs(url.query).items()}
+        settings, jobs = self.server.settings, self.server.jobs
+        # The login shell is public. Every data/config/audio/API route requires a token.
+        if method == 'GET' and path in ('/', '/index.html', '/app.js', '/style.css'):
+            self.send_file(HOME / 'web' / ('index.html' if path == '/' else path[1:]))
+            return
+        if method == 'POST':
+            # Cookie-authenticated management must be same-origin (no permissive CORS).
+            origin = self.headers.get('Origin')
+            if origin and urllib.parse.urlsplit(origin).netloc != self.headers.get('Host'):
+                self.send_json(403, {'error': '不允许跨站请求；接口调用请使用Bearer鉴权'})
+                return
+        if method == 'POST' and path == '/api/session':
+            p = self.read_body()
+            if not hmac.compare_digest(str(p.get('token', '')).encode(), settings.value['token'].encode()):
+                self.send_json(401, {'error': '访问令牌不正确'})
+                return
+            secure = '; Secure' if self.headers.get('X-Forwarded-Proto') == 'https' else ''
+            cookie = 'suisen_session=' + settings.value['token'] + '; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800' + secure
+            self.send_json(200, {'ok': True}, {'Set-Cookie': cookie})
+            return
+        if not self.authenticated(query):
+            self.send_json(401, {'error': '请使用访问令牌登录，或发送 Authorization: Bearer TOKEN'})
+            return
+        if method == 'GET' and path == '/health':
+            self.send_json(200, {'status': 'ok', 'version': VERSION, 'engine': jobs.adapter.active_info})
+        elif method == 'GET' and path == '/api/config':
+            info = settings.public()
+            info['active_network'] = {'host': self.server.server_address[0], 'port': self.server.server_address[1]}
+            info['engine'] = jobs.adapter.active_info
+            info['version'] = VERSION
+            self.send_json(200, info)
+        elif method == 'POST' and path == '/api/profiles':
+            self.send_json(200, settings.save_profile(self.read_body()))
+        elif method == 'POST' and path == '/api/settings':
+            settings.update(self.read_body())
+            self.send_json(200, {'ok': True, 'message': '已保存；网络设置需点击重启服务后生效'})
+        elif method == 'GET' and path == '/api/jobs':
+            self.send_json(200, jobs.list())
+        elif method == 'POST' and path == '/api/split':
+            p = self.read_body()
+            chunks = split_book(str(p.get('text', '')), p.get('chunk_chars', 180))
+            self.send_json(200, {'total': len(chunks), 'chapters': len({c['chapter'] for c in chunks}),
+                                 'samples': [c['text'][:100] for c in chunks[:4]]})
+        elif method == 'POST' and path in ('/api/jobs', '/prepare'):
+            j = jobs.create(self.read_body(), key=self.headers.get('Idempotency-Key'))
+            self.send_json(202, {'job_id': j['id'], **j}, {'Location': '/api/jobs/' + j['id']})
+        elif method == 'GET' and path == '/prepare':
+            j = jobs.create({'text': query.get('text', ''), 'language': query.get('language', 'zh'), 'kind': 'preview'})
+            self.send_json(202, {'job_id': j['id'], **j})
+        elif method == 'POST' and path.startswith('/api/jobs/'):
+            _, _, _, id, action = path.split('/')
+            self.send_json(200, jobs.control(id, action))
+        elif method == 'GET' and path.startswith('/api/jobs/'):
+            id = path.split('/')[3]
+            self.send_json(200, jobs.public(jobs.jobs[id]))
+        elif method == 'GET' and path == '/status':
+            j = jobs.public(jobs.jobs[query.get('id') or query.get('job_id')])
+            self.send_json(200, {**j, 'ready': j['status'] == 'completed', 'audio_url': '/audio?id=' + j['id']})
+        elif method == 'GET' and path == '/audio':
+            j = jobs.jobs[query.get('id') or query.get('job_id')]
+            if j['status'] != 'completed':
+                self.send_json(409, {'error': '音频尚未完成', 'status': j['status']})
+                return
+            self.send_file(jobs.root / j['id'] / j['outputs'][0])
+        elif method == 'GET' and path.startswith('/files/'):
+            parts = path.split('/')
+            if len(parts) != 4:
+                raise ValueError('无效文件路径')
+            id, name = parts[2], urllib.parse.unquote(parts[3])
+            j = jobs.jobs[id]
+            allowed = j['outputs'] + (['有声书.zip'] if j['status'] == 'completed' else [])
+            if name not in allowed:
+                raise KeyError(name)
+            self.send_file(jobs.root / id / name, query.get('download') == '1')
+        elif path in ('/tts', '/v1/audio/speech') and method in ('GET', 'POST'):
+            p = query if method == 'GET' else self.read_body()
+            requested = p.get('profile_id') or p.get('model') or settings.value['default_profile']
+            if p.get('response_format', 'wav') != 'wav':
+                raise ValueError('本软件兼容接口当前输出WAV；response_format请设为wav')
+            j = jobs.create({'text': p.get('input') or p.get('text', ''), 'profile_id': requested,
+                             'language': p.get('language', 'zh'), 'kind': 'preview',
+                             'instruct': p.get('instructions', ''), 'gap_ms': 0})
+            deadline = time.monotonic() + 600
+            while jobs.jobs[j['id']]['status'] in ('queued', 'running', 'merging') and time.monotonic() < deadline:
+                time.sleep(.1)
+            result = jobs.jobs[j['id']]
+            if result['status'] == 'completed':
+                if len(result['outputs']) != 1:
+                    self.send_json(409, {'error': '请求产生多章音频，请使用异步jobs接口', 'job_id': j['id']})
+                else:
+                    self.send_file(jobs.root / j['id'] / result['outputs'][0])
+            else:
+                self.send_json(504 if result['status'] in ('queued', 'running') else 502,
+                               {'error': result['error'] or '合成尚未完成，可继续查询status', 'job_id': j['id']})
+        elif method == 'GET' and path == '/v1/models':
+            self.send_json(200, {'object': 'list', 'data': [{'id': p['id'], 'object': 'model', 'owned_by': 'local'}
+                           for p in settings.value['profiles'] if p['kind'] != 'translation']})
+        elif method == 'POST' and path in ('/api/restart', '/api/shutdown'):
+            if self.client_address[0] not in ('127.0.0.1', '::1'):
+                self.send_json(403, {'error': '请在服务电脑上重启或停止软件'})
+                return
+            self.server.restart = path == '/api/restart'
+            self.send_json(200, {'ok': True, 'network': settings.value['network']})
+            threading.Thread(target=self.server.shutdown, daemon=True).start()
+        else:
+            self.send_json(404, {'error': '接口不存在'})
+
+def main():
+    for output in (sys.stdout, sys.stderr):
+        if hasattr(output, 'reconfigure'):
+            output.reconfigure(encoding='utf-8', errors='replace')
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--open', action='store_true', help='在浏览器打开前端')
+    ap.add_argument('--data-dir', type=Path, help='隔离的数据目录，默认软件/data')
+    ap.add_argument('--port', type=int, help='仅本次启动覆盖端口')
+    args = ap.parse_args()
+    settings = Settings(args.data_dir.resolve()) if args.data_dir else Settings()
+    os.environ['SUISEN_LOG_DIR'] = str(settings.data / 'logs')
+    jobs = Jobs(settings)
+    try:
+        while True:
+            net = settings.value['network']
+            server = Server((net['host'], net['port'] if args.port is None else args.port), Handler)
+            server.settings, server.jobs, server.restart = settings, jobs, False
+            url = f'http://127.0.0.1:{server.server_port}/'
+            print('\n文本转有声书 ' + VERSION, flush=True)
+            print('软件：' + str(HOME), flush=True)
+            print('界面：' + url, flush=True)
+            print('访问令牌：' + settings.value['token'], flush=True)
+            print('监听：' + str(server.server_address) + '；关闭此窗口可停止服务。', flush=True)
+            print('本地模型首次生成时加载；未加载不代表正在CPU推理。', flush=True)
+            if args.open:
+                webbrowser.open(url + '#token=' + settings.value['token'])
+            try:
+                server.serve_forever(poll_interval=.3)
+            finally:
+                server.server_close()
+            if not server.restart:
+                break
+            args.port = None
+    except KeyboardInterrupt:
+        pass
+    finally:
+        jobs.shutdown()
+
+if __name__ == '__main__':
+    main()

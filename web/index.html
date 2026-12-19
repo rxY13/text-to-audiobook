@@ -1,0 +1,540 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>文本转有声书 · Text to Audiobook</title>
+    <link rel="stylesheet" href="/style.css" />
+  </head>
+  <body>
+    <aside class="sidebar">
+      <div class="brand">
+        <span class="brand-mark">书</span>
+        <div>文本转有声书<span>Text to Audiobook</span></div>
+      </div>
+      <div class="nav-label">工作空间</div>
+      <nav>
+        <button class="nav active" data-tab="studio">
+          <i>◈</i>语音创作<span>01</span></button
+        ><button class="nav" data-tab="books">
+          <i>▤</i>有声书工坊<span>02</span></button
+        ><button class="nav" data-tab="models">
+          <i>⬡</i>模型与连接<span>03</span></button
+        ><button class="nav" data-tab="settings">
+          <i>⚙</i>服务设置<span>04</span>
+        </button>
+      </nav>
+      <div class="sidebar-bottom">
+        <div class="local-dot"><b></b>LOCAL FIRST</div>
+        <p>
+          你的模型，你的声音。<br />只有选择外部连接，文本才会发送到该接口。
+        </p>
+        <small>Text to Audiobook <span id="version">0.1</span></small>
+      </div>
+    </aside>
+    <main>
+      <header>
+        <div class="breadcrumb">
+          工作空间 <span>/</span> <b id="page-name">语音创作</b>
+        </div>
+        <div class="header-right">
+          <span class="pill" id="connection">正在连接</span
+          ><span class="avatar">S</span>
+        </div>
+      </header>
+      <section id="studio" class="page active">
+        <div class="page-title">
+          <div>
+            <span class="eyebrow">MAKE WORDS COME ALIVE</span>
+            <h1>文本转有声书<span>。</span></h1>
+            <p>先试听一段文字，或前往「有声书工坊」导入整本书。</p>
+          </div>
+          <span class="outlined-tag">创作台 / 01</span>
+        </div>
+        <div class="hero">
+          <div>
+            <span class="hero-badge">离线演示 · 无需模型</span>
+            <h2>先试流程，再接入人声。</h2>
+            <p>
+              默认演示只产生提示音，不使用角色声音。<br />要听真实朗读，请先添加本地或外部语音连接。
+            </p>
+            <button class="text-button" data-go="models">
+              管理模型与连接 <span>↗</span>
+            </button>
+          </div>
+          <div class="wave-art" aria-hidden="true">
+            <div class="orb"></div>
+            <div class="bars"></div>
+            <span>TEXT TO AUDIOBOOK</span>
+          </div>
+        </div>
+        <div class="studio-grid">
+          <article class="card compose">
+            <div class="card-heading">
+              <h3>文字输入</h3>
+              <span class="muted">短文试听</span>
+            </div>
+            <textarea id="preview-text" placeholder="输入一段试听文本……">
+今天也辛苦了。要不要先休息一下，再继续读我们的故事？</textarea
+            >
+            <div class="editor-footer">
+              <span><b id="preview-count">0</b> / 3,000 字</span
+              ><button class="subtle" id="clear-preview">清空</button>
+            </div>
+            <div class="controls">
+              <label
+                >语音模型<select
+                  id="preview-profile"
+                  class="tts-profiles"
+                ></select></label
+              ><label
+                >朗读语言<select id="preview-language">
+                  <option value="zh">中文</option>
+                  <option value="ja">日语</option>
+                  <option value="en">英语</option>
+                </select></label
+              >
+            </div>
+            <details class="advanced">
+              <summary>可选：翻译与语气</summary>
+              <div class="controls">
+                <label class="check"
+                  ><input
+                    type="checkbox"
+                    id="preview-translate"
+                  />先翻译为朗读语言</label
+                ><label
+                  >翻译连接<select
+                    id="preview-translator"
+                    class="translators"
+                  ></select
+                ></label>
+              </div>
+              <input
+                id="preview-instruct"
+                placeholder="语气指令（模型需支持，例如：轻声、自然地说）"
+              />
+              <p class="hint">
+                不开启翻译时，直接朗读原文；选择日语不会自动把中文翻成日语。
+              </p>
+            </details>
+            <button class="primary wide" id="generate">▶ 生成试听</button>
+            <p class="hint">
+              选择“离线演示”只会生成提示音。真实模型首次加载可能较慢，任务在后台运行。
+            </p>
+          </article>
+          <article class="card output">
+            <div class="card-heading">
+              <h3>声音预览</h3>
+              <span class="tiny-dot"></span>
+            </div>
+            <div id="preview-empty" class="empty-state">
+              <div class="record-icon">♪</div>
+              <h3>下一段声音，在这里诞生</h3>
+              <p>生成后可播放、下载，也可在下方查看任务状态。</p>
+            </div>
+            <div id="preview-output" hidden>
+              <div class="result-art">≈</div>
+              <h3 id="preview-result-title"></h3>
+              <p id="preview-result-info" class="muted"></p>
+              <audio id="preview-player" controls preload="metadata"></audio
+              ><a id="preview-download" class="secondary" download
+                >↓ 下载 WAV</a
+              >
+            </div>
+            <div class="engine-note">
+              <span>当前引擎</span><b id="engine-info">首次生成时加载</b
+              ><small>GPU状态以实际模型加载结果为准</small>
+            </div>
+          </article>
+        </div>
+        <div class="section-heading">
+          <h2>最近的声音</h2>
+          <button class="subtle" id="refresh-jobs">刷新 ↻</button>
+        </div>
+        <div class="card" id="recent-jobs"></div>
+      </section>
+      <section id="books" class="page">
+        <div class="page-title">
+          <div>
+            <span class="eyebrow">A STORY, CHAPTER BY CHAPTER</span>
+            <h1>把故事，读给你听<span>。</span></h1>
+            <p>整本导入，自动分段。可以暂停，也可以明天接着做。</p>
+          </div>
+          <span class="outlined-tag">有声书 / 02</span>
+        </div>
+        <div class="book-grid">
+          <article class="card">
+            <div class="card-heading">
+              <h3>新建有声书</h3>
+              <label class="secondary upload"
+                >↑ 导入 TXT / MD<input
+                  id="book-file"
+                  type="file"
+                  accept=".txt,.md"
+                  hidden
+              /></label>
+            </div>
+            <label
+              >作品名称<input
+                id="book-title"
+                placeholder="例如：我们的故事 · 第一卷" /></label
+            ><textarea
+              id="book-text"
+              class="book-text"
+              placeholder="粘贴小说全文，或从本地导入文本文件。\n\n第一章 初遇\n故事从这里开始……"
+            ></textarea>
+            <div class="editor-footer">
+              <span id="book-count">0 字</span><span>UTF-8 / GB18030</span>
+            </div>
+            <div class="controls">
+              <label
+                >语音模型<select
+                  id="book-profile"
+                  class="tts-profiles"
+                ></select></label
+              ><label
+                >朗读语言<select id="book-language">
+                  <option value="zh">中文</option>
+                  <option value="ja">日语</option>
+                  <option value="en">英语</option>
+                </select></label
+              >
+            </div>
+            <div class="controls">
+              <label
+                >每段最多字数<input
+                  type="number"
+                  id="chunk-chars"
+                  value="180"
+                  min="40"
+                  max="400" /></label
+              ><label
+                >段间停顿（毫秒）<input
+                  type="number"
+                  id="gap-ms"
+                  value="250"
+                  min="0"
+                  max="3000"
+              /></label>
+            </div>
+            <div class="controls">
+              <label class="check"
+                ><input
+                  type="checkbox"
+                  id="book-translate"
+                />先翻译，再朗读</label
+              ><label
+                >翻译连接<select
+                  id="book-translator"
+                  class="translators"
+                ></select
+              ></label>
+            </div>
+            <input id="book-instruct" placeholder="可选语气指令" />
+            <div class="button-row">
+              <button class="secondary" id="split-preview">预览分段</button
+              ><button class="primary" id="create-book">＋ 加入生成队列</button>
+            </div>
+            <div id="split-result" class="hint"></div>
+          </article>
+          <div>
+            <div class="card instruction-card">
+              <div class="small-icon">▤</div>
+              <h3>一本书，不是一条超长请求</h3>
+              <ol>
+                <li>
+                  <b>识别章节</b>
+                  <p>按“第X章 / Chapter X”等标题分章，按句子拆成短段。</p>
+                </li>
+                <li>
+                  <b>逐段生成</b>
+                  <p>每段完成即保存；出错后继续，不会整本重新生成。</p>
+                </li>
+                <li>
+                  <b>下载有声书</b>
+                  <p>按章输出WAV，超过80分钟自动拆卷，提供ZIP打包。</p>
+                </li>
+              </ol>
+              <div class="notice">
+                支持单任务最多500万字。翻译是可选步骤，质量需要抽听；本地生成速度取决于硬件。
+              </div>
+            </div>
+            <div class="card compact">
+              <span class="eyebrow">三部分 / 可拼接</span>
+              <div class="module-line">
+                软件 <span>＋</span> 基础模型 <span>＋</span> 训练模型
+              </div>
+              <p class="hint">连云端或现有HTTP服务时，无需下载本地模型包。</p>
+            </div>
+          </div>
+        </div>
+        <div class="section-heading">
+          <h2>有声书任务</h2>
+          <span class="muted">暂停 / 继续 / 保留已完成音频</span>
+        </div>
+        <div id="book-jobs"></div>
+      </section>
+      <section id="models" class="page">
+        <div class="page-title">
+          <div>
+            <span class="eyebrow">BRING YOUR OWN MODEL</span>
+            <h1>模型自由，连接自由<span>。</span></h1>
+            <p>本地权重、现有服务或云端接口，都由你选择。</p>
+          </div>
+          <button class="primary" id="new-profile">＋ 添加连接</button>
+        </div>
+        <div class="module-cards">
+          <div class="card">
+            <span class="step">01</span>
+            <h3>软件本体</h3>
+            <p>浏览器界面与任务服务</p>
+            <code id="software-path"></code>
+          </div>
+          <div class="card">
+            <span class="step">02</span>
+            <h3>基础模型</h3>
+            <p>公共解码器与分词器，可复用</p>
+            <code>models / base</code>
+          </div>
+          <div class="card">
+            <span class="step">03</span>
+            <h3>训练后的模型</h3>
+            <p>训练权重与音色嵌入，可切换</p>
+            <code>models / voice</code>
+          </div>
+        </div>
+        <div id="profile-list" class="profile-list"></div>
+        <article class="card" id="profile-editor" hidden>
+          <div class="card-heading">
+            <h3 id="profile-editor-title">添加模型连接</h3>
+            <button class="subtle" id="close-editor">关闭 ×</button>
+          </div>
+          <form id="profile-form">
+            <input type="hidden" id="profile-id" />
+            <div class="controls">
+              <label
+                >连接名称<input
+                  id="profile-name"
+                  required
+                  placeholder="例如：本地朗读服务" /></label
+              ><label
+                >接口类型<select id="profile-kind">
+                  <option value="bundle">
+                    本地 CustomVoice（需自备引擎和模型）
+                  </option>
+                  <option value="openai">OpenAI兼容 TTS（本地 / 云端）</option>
+                  <option value="http">自定义 HTTP TTS（返回音频）</option>
+                  <option value="translation">
+                    OpenAI兼容文本翻译（本地 / 云端）
+                  </option>
+                </select></label
+              >
+            </div>
+            <div id="bundle-fields">
+              <div class="controls">
+                <label
+                  >基础模型目录<input
+                    id="base-dir"
+                    placeholder="../models/base" /></label
+                ><label
+                  >训练模型目录<input
+                    id="voice-dir"
+                    placeholder="../models/voice"
+                /></label>
+              </div>
+              <div class="controls">
+                <label
+                  >说话人ID<input
+                    id="speaker-id"
+                    type="number"
+                    value="3000" /></label
+                ><label
+                  >推理后端<select id="acceleration">
+                    <option value="DML">GPU：Vulkan + DirectML</option>
+                    <option value="CPU">CPU（明确手动选择）</option>
+                  </select></label
+                >
+              </div>
+              <p class="hint">
+                可填绝对路径或相对项目根目录的路径。需要pack.json描述的GGUF推理包；不能直接填写safetensors训练checkpoint。
+              </p>
+            </div>
+            <div id="http-fields" hidden>
+              <label
+                >完整接口地址<input
+                  id="profile-url"
+                  placeholder="http://127.0.0.1:8000/v1/audio/speech"
+              /></label>
+              <div class="controls">
+                <label
+                  >模型名<input
+                    id="profile-model"
+                    placeholder="服务端模型ID" /></label
+                ><label
+                  >音色 / voice<input id="profile-voice" placeholder="语音服务提供的音色 ID"
+                /></label>
+              </div>
+              <div class="controls">
+                <label
+                  >API密钥<input
+                    id="profile-key"
+                    type="password"
+                    autocomplete="new-password"
+                    placeholder="可留空；更改接口地址或类型后需重填" /></label
+                ><label
+                  >单段超时（秒）<input
+                    id="profile-timeout"
+                    type="number"
+                    value="180"
+                    min="5"
+                    max="1800"
+                /></label>
+              </div>
+              <label class="check"
+                ><input id="clear-key" type="checkbox" />清除已保存密钥</label
+              ><label id="template-label"
+                >请求模板（自定义HTTP）<textarea
+                  id="profile-template"
+                  class="code-editor"
+                >
+{"text":"{text}","language":"{language}"}</textarea
+                ></label
+              ><label id="extra-label"
+                >附加JSON参数（OpenAI兼容TTS）<textarea
+                  id="profile-extra"
+                  class="code-editor"
+                >
+{}</textarea
+                >
+              </label>
+              <p class="hint">
+                自定义模板支持
+                {text}、{language}、{voice}、{model}、{instruct}。必须直接返回WAV/FLAC/MP3音频。不会执行脚本。云端连接会把文本发送到你填写的地址。
+              </p>
+            </div>
+            <div class="button-row">
+              <button type="submit" class="primary">保存连接</button
+              ><span class="hint"
+                >密钥只保存在本机data目录，不会在界面回显。</span
+              >
+            </div>
+          </form>
+        </article>
+      </section>
+      <section id="settings" class="page">
+        <div class="page-title">
+          <div>
+            <span class="eyebrow">YOUR SERVER, YOUR RULES</span>
+            <h1>声音，送到需要的地方<span>。</span></h1>
+            <p>电脑、手机与远程客户端，共用同一个服务。</p>
+          </div>
+          <span class="outlined-tag">服务 / 04</span>
+        </div>
+        <div class="settings-grid">
+          <article class="card">
+            <div class="card-heading">
+              <h3>网络与默认模型</h3>
+              <span class="pill">令牌鉴权</span>
+            </div>
+            <label
+              >监听范围<select id="listen-host">
+                <option value="127.0.0.1">仅本机 · 127.0.0.1</option>
+                <option value="0.0.0.0">局域网 / 反向代理 · 0.0.0.0</option>
+              </select></label
+            ><label
+              >服务端口<input
+                id="listen-port"
+                type="number"
+                min="1024"
+                max="65535"
+                value="8796" /></label
+            ><label
+              >默认朗读模型<select
+                id="default-profile"
+                class="tts-profiles"
+              ></select
+            ></label>
+            <p id="active-address" class="notice"></p>
+            <div class="button-row">
+              <button class="primary" id="save-settings">保存设置</button
+              ><button class="secondary" id="restart-server">
+                应用并重启服务
+              </button>
+            </div>
+            <p class="hint">
+              重启/停止仅可在服务电脑操作。不自动修改防火墙、路由器或现有语音服务。
+            </p>
+            <hr />
+            <h3>访问令牌</h3>
+            <p class="hint">
+              首次启动自动生成，显示在启动窗口，也保存在data/settings.json。局域网设备首次打开网页需输入令牌。此令牌可管理软件，请只给可信的人。
+            </p>
+            <label
+              >远程客户端输入令牌<input
+                id="remote-token"
+                type="password"
+                placeholder="粘贴令牌以登录" /></label
+            ><button class="secondary" id="login-settings">
+              使用此令牌登录
+            </button>
+          </article>
+          <div>
+            <article class="card">
+              <h3>局域网与远程访问</h3>
+              <ol class="plain-list">
+                <li>
+                  局域网：选0.0.0.0，重启后手机访问
+                  <code>http://电脑IP:端口</code
+                  >。同一Wi-Fi或热点即可，仍需防火墙允许且网络没有隔离。
+                </li>
+                <li>
+                  远程：将本机端口接入你自己的HTTPS反向代理或私有VPN，再通过域名/VPN地址访问。
+                </li>
+                <li>
+                  不要把明文HTTP端口直接转发到公网；HTTPS和网络入口需自行部署，本软件不代办。
+                </li>
+              </ol>
+            </article>
+            <article class="card compact">
+              <h3>供其他软件调用</h3>
+              <p class="hint">Bearer令牌必填；model使用本软件连接ID。</p>
+              <pre id="api-example"></pre>
+              <p class="hint">
+                短超时客户端：POST /prepare → GET /status?id=… → GET
+                /audio?id=…。也提供 /v1/models、/tts、/api/jobs 长任务接口。
+              </p>
+            </article>
+            <article class="card compact">
+              <h3>数据位置</h3>
+              <code id="data-path"></code>
+              <p class="hint">
+                任务、文本、密钥都在此目录。分享软件时不要把自己的data目录打包进去。
+              </p>
+            </article>
+          </div>
+        </div>
+      </section>
+      <footer>
+        文本转有声书 <span>本地优先 · 可组合 · 不替换原服务</span>
+      </footer>
+    </main>
+    <div id="toast" role="status"></div>
+    <dialog id="login-dialog">
+      <form id="login-form">
+        <div class="brand-mark">水</div>
+        <h2>连接有声书服务</h2>
+        <p>请输入服务电脑启动窗口中的访问令牌。</p>
+        <input
+          id="login-token"
+          type="password"
+          required
+          placeholder="访问令牌"
+          autocomplete="current-password"
+        /><button class="primary wide">连接</button>
+        <p id="login-error" class="hint"></p>
+      </form>
+    </dialog>
+    <script src="/app.js"></script>
+  </body>
+</html>

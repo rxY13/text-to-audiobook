@@ -1,0 +1,4 @@
+* text=auto eol=lf
+*.cmd text eol=crlf
+# A unified diff preserves the upstream indentation on blank context lines.
+*.patch text eol=lf whitespace=-blank-at-eol
