@@ -19,7 +19,8 @@
 这条路径需要自己准备兼容环境。项目没有下载、训练、提取或分发角色音色的步骤。建议先通过已有 HTTP 服务接入。
 
 - 本地适配器面向 Windows x64 的 Qwen3-TTS 12 Hz 1.7B CustomVoice 推理导出，不直接接受单个 safetensors 或 LoRA 文件。
-- 对接的上游为 [Qwen3-TTS-GGUF](https://github.com/HaujetZhao/Qwen3-TTS-GGUF/tree/74feb581bc8cefb835fc608107e857036d7580a1)。只在引擎**副本**的 `qwen3_tts_gguf` 目录内应用 [base_dir 补丁](../extras/engine-base-dir.patch)，让该包可从 Python 环境导入，或放到仓库下被忽略的 `vendor/qwen3_tts_gguf/`。
+- [base_dir 补丁](../extras/engine-base-dir.patch) 针对 [HaujetZhao/Qwen3-TTS-GGUF 的 `engine.py`](https://github.com/HaujetZhao/Qwen3-TTS-GGUF/blob/74feb581bc8cefb835fc608107e857036d7580a1/qwen3_tts_gguf/inference/engine.py)，固定提交为 `74feb581bc8cefb835fc608107e857036d7580a1`。上游采用 [MIT 许可](https://github.com/HaujetZhao/Qwen3-TTS-GGUF/blob/74feb581bc8cefb835fc608107e857036d7580a1/LICENSE)。仓库保留了[上游版权和完整许可声明](../extras/LICENSE.engine)，其范围仅限于相应上游内容。
+- 只在引擎**副本**的 `qwen3_tts_gguf` 目录内应用补丁，让该包可从 Python 环境导入，或放到仓库下被忽略的 `vendor/qwen3_tts_gguf/`。
 - 请依上游说明准备对应推理依赖、匹配的 llama.cpp b10621 本地库和驱动。GPU 模式会核对 Vulkan 卸载记录与 DirectML 解码后端；没有成功确认就报错，不静默切换到 CPU。
 - 以下是协议目录示例，**不是下载链接**。示例中的 ID 需要替换为自己的导出配置。目录在 UI 中可以自行设置。
 
@@ -39,4 +40,4 @@ voice/
     proj_bias.npy
 ```
 
-基础目录复用分词器与解码器，训练导出目录保存 Talker、Predictor 和嵌入表。不要把他人的音色权重与这个仓库一起发布。本项目代码的许可证不替代模型、素材或第三方依赖各自的许可。
+基础目录复用分词器与解码器，训练导出目录保存 Talker、Predictor 和嵌入表。模型、音色、素材和其他依赖需要分别确认使用与分发权限。本项目尚未指定整体许可证。

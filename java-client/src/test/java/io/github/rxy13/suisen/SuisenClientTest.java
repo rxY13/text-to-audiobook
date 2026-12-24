@@ -102,6 +102,17 @@ class SuisenClientTest {
         assertEquals(1, requests.get());
     }
 
+    @Test void consecutiveTransientFailuresStopAfterThreeRetries() {
+        for (int status : List.of(429, 502, 503, 504)) {
+            responses.add(new Reply(status, new byte[0]));
+        }
+        snapshot("completed");
+        var error = assertThrows(SuisenClient.ApiException.class,
+                () -> client.await(ID, Duration.ofSeconds(8), job -> fail("unexpected progress")));
+        assertEquals(504, error.status());
+        assertEquals(4, requests.get());
+    }
+
     @Test void noImplicitRetryOfWritesOrConflicts() {
         responses.add(new Reply(503, new byte[0]));
         responses.add(new Reply(409, new byte[0]));
@@ -156,9 +167,14 @@ class SuisenClientTest {
         assertEquals(2, requests.get());
     }
 
-    private static byte[] chapterZip() throws IOException {
+    private static byte[] chapterZip(String... precedingEntries) throws IOException {
         var bytes = new ByteArrayOutputStream();
         try (var zip = new ZipOutputStream(bytes)) {
+            for (String name : precedingEntries) {
+                zip.putNextEntry(new ZipEntry(name));
+                zip.write("test text".getBytes(UTF_8));
+                zip.closeEntry();
+            }
             zip.putNextEntry(new ZipEntry("第一章.wav"));
             zip.write("RIFF".getBytes(UTF_8));
             zip.closeEntry();
@@ -176,12 +192,22 @@ class SuisenClientTest {
         }
     }
 
-    @Test void badCentralCrcIsRejected(@TempDir Path dir) throws IOException {
-        byte[] data = chapterZip();
-        // The single-entry fixture has a 22-byte end record without a comment.
+    private static void corruptFirstCentralCrc(byte[] data) {
+        // These fixtures have a 22-byte end record without a comment.
         int central = java.nio.ByteBuffer.wrap(data).order(java.nio.ByteOrder.LITTLE_ENDIAN)
                 .getInt(data.length - 6);
         data[central + 16] ^= 1;
+    }
+
+    @Test void badCentralCrcIsRejected(@TempDir Path dir) throws IOException {
+        byte[] data = chapterZip();
+        corruptFirstCentralCrc(data);
+        failedDownload(dir, new Reply(200, data), IOException.class);
+    }
+
+    @Test void corruptSourceTextAlsoRejectsTheArchive(@TempDir Path dir) throws IOException {
+        byte[] data = chapterZip("原文.txt");
+        corruptFirstCentralCrc(data);
         failedDownload(dir, new Reply(200, data), IOException.class);
     }
 
@@ -197,6 +223,12 @@ class SuisenClientTest {
         byte[] bytes = chapterZip();
         responses.add(new Reply(200, bytes));
         assertArrayEquals(bytes, Files.readAllBytes(client.download(ID, dir.resolve("book.zip"))));
+    }
+
+    @Test void malformedTokenNeverAppearsInErrors() {
+        var failure = assertThrows(IllegalArgumentException.class,
+                () -> new SuisenClient(URI.create("http://127.0.0.1"), "invalid-fixture\n"));
+        assertFalse(failure.getMessage().contains("invalid-fixture"));
     }
 
     @Test void refusesUnsafeEndpointsAndPathInjection() {

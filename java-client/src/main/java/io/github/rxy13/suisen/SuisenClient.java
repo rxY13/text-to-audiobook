@@ -47,6 +47,10 @@ public final class SuisenClient {
         if (token == null || token.isBlank()) {
             throw new IllegalArgumentException("Set SUISEN_TOKEN first");
         }
+        // HttpRequest may quote an invalid header, including the token, in errors.
+        if (!token.matches("[!-~]+")) {
+            throw new IllegalArgumentException("SUISEN_TOKEN must contain only visible ASCII characters");
+        }
         this.base = base;
         this.token = token;
         this.http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5))

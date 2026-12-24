@@ -71,7 +71,14 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def validate_api_key(key):
+    # http.client can include the full invalid header in its exception message.
+    if not isinstance(key, str) or not re.fullmatch(r'[!-~]*', key):
+        raise ValueError('API 密钥只能包含可见 ASCII 字符，请检查空格和换行')
+
+
 def request_json(url, body, key='', timeout=180):
+    validate_api_key(key)
     if not url.startswith(('http://', 'https://')):
         raise ValueError('接口地址必须以 http:// 或 https:// 开头')
     headers = {'Content-Type': 'application/json', 'User-Agent': 'TextToAudiobook/0.1'}

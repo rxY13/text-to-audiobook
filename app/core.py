@@ -12,7 +12,7 @@ import time
 import uuid
 import wave
 import zipfile
-from adapters import Adapters
+from adapters import Adapters, validate_api_key
 
 HOME = Path(__file__).resolve().parents[1]
 DATA = HOME / 'data'
@@ -88,6 +88,7 @@ class Settings:
             # Never forward a stored key to a newly entered endpoint.
             keep_key = old.get('url') == clean.get('url') and old.get('kind') == kind
             clean['api_key'] = '' if p.get('clear_key') else (p.get('api_key') or (old.get('api_key', '') if keep_key else ''))
+            validate_api_key(clean['api_key'])
             self.value['profiles'] = [clean if x['id'] == clean['id'] else x for x in self.value['profiles']]
             if not old:
                 self.value['profiles'].append(clean)
@@ -141,10 +142,19 @@ def split_book(text, limit=180):
     return chunks
 
 def wav_frames(p):
-    with wave.open(str(p), 'rb') as w:
-        if (w.getnchannels(), w.getsampwidth(), w.getframerate()) != (1, 2, 24000):
-            raise ValueError('音频格式不匹配，不能合并')
-        return w.getnframes()
+    try:
+        with wave.open(str(p), 'rb') as w:
+            if (w.getnchannels(), w.getsampwidth(), w.getframerate()) != (1, 2, 24000):
+                raise ValueError('音频格式不匹配，不能合并')
+            # The header alone may advertise frames lost during an interrupted write.
+            frames = w.getnframes()
+            if frames:
+                w.setpos(frames - 1)
+            if not frames or len(w.readframes(1)) != 2:
+                raise ValueError('音频段为空或不完整，不能继续合并')
+            return frames
+    except (wave.Error, EOFError):
+        raise ValueError('音频段格式错误或文件头不完整，不能继续合并') from None
 
 class Jobs:
     def __init__(self, settings, start=True):
@@ -154,6 +164,7 @@ class Jobs:
         self.lock = threading.RLock()
         self.adapter = Adapters()
         self.queue = queue.PriorityQueue()
+        self.pending = set()
         self.counter = itertools.count()
         self.jobs = {}
         self.submissions = {}
@@ -190,7 +201,7 @@ class Jobs:
 
     def create(self, payload, key=None):
         """Single-process idempotency: persist hashes with the job before queueing."""
-        if not key:
+        if key is None:
             return self._create(payload)
         if not re.fullmatch(r'[A-Za-z0-9._:-]{1,128}', key):
             raise ValueError('Idempotency-Key: use 1–128 letters, digits or . _ : -')
@@ -207,7 +218,10 @@ class Jobs:
         return self._create(payload, submission)
 
     def _create(self, payload, submission=None):
-        text = str(payload.get('text', '')).strip()
+        text = payload.get('text', '')
+        if not isinstance(text, str):
+            raise ValueError('正文必须是字符串')
+        text = text.strip()
         if not text or len(text) > 5_000_000:
             raise ValueError('请输入文本（单任务最多500万字，可分卷导入）')
         kind = payload.get('kind', 'preview')
@@ -263,6 +277,11 @@ class Jobs:
         return self.public(j)
 
     def enqueue(self, j):
+        # Called under self.lock. A paused or cancelled job can still have a
+        # pending queue entry when resumed. Keep its place instead of adding one.
+        if j['id'] in self.pending:
+            return
+        self.pending.add(j['id'])
         self.queue.put((0 if j['kind'] == 'preview' else 1, next(self.counter), j['id']))
 
     def control(self, id, action):
@@ -271,14 +290,15 @@ class Jobs:
             if action == 'resume' and j['status'] in ('paused', 'failed', 'cancelled'):
                 for i in range(j['done']):
                     p = self.root / id / f'{i:06d}.wav'
-                    if not p.exists() or wav_frames(p) < 1:
+                    if not p.is_file():
                         raise ValueError('完成段文件缺失，请新建任务以免产生缺音')
+                    wav_frames(p)
                 j['status'], j['error'] = 'queued', ''
                 self.enqueue(j)
             elif action == 'pause' and j['status'] in ('running', 'queued'):
                 j['status'] = 'pausing' if j['status'] == 'running' else 'paused'
             elif action == 'cancel' and j['status'] not in ('completed', 'cancelled', 'merging'):
-                j['status'] = 'cancelling' if j['status'] in ('running', 'pausing') else 'cancelled'
+                j['status'] = 'cancelling' if j['status'] in ('running', 'pausing', 'cancelling') else 'cancelled'
             else:
                 raise ValueError('当前任务状态不支持此操作')
             self.persist(j)
@@ -300,6 +320,7 @@ class Jobs:
                 continue
             j = self.jobs[id]
             with self.lock:
+                self.pending.discard(id)
                 if j['status'] != 'queued':
                     self.queue.task_done()
                     continue
@@ -349,7 +370,10 @@ class Jobs:
                         self.persist(j)
             except Exception as e:
                 with self.lock:
-                    j['status'], j['error'] = 'failed', str(e)[:500]
+                    if j['status'] == 'cancelling':
+                        j['status'], j['error'] = 'cancelled', ''
+                    else:
+                        j['status'], j['error'] = 'failed', str(e)[:500]
                     self.persist(j)
             finally:
                 self.queue.task_done()

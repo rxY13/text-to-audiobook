@@ -46,6 +46,8 @@ Remove-Item Env:SUISEN_TOKEN
 
 `submit` 返回后无需保持终端连接。`export` 等到服务端完成归档，再流式下载。长任务也支持 `pause`、`resume` 和 `cancel`。同一个提交键重复提交同一请求会返回原任务；相同键和不同请求返回 HTTP 409。想重新生成，请换键。
 
+客户端会将提交键写到标准错误，方便超时后用原键重试。请使用普通任务标识，勿将令牌、密钥或个人信息用作提交键。粘贴令牌和 API 密钥时请去掉空格与换行。
+
 可选环境变量：`SUISEN_PROFILE` 指定语音连接 ID，`SUISEN_URL` 指定服务地址。Java 客户端默认访问 `http://127.0.0.1:8796`，非回环地址要求 HTTPS。
 
 ## 分工与边界
@@ -61,12 +63,12 @@ flowchart LR
   W --> T["演示 / HTTP / 本地推理"]
   T --> F["段落 WAV 与检查点"]
   F -->|还有下一段| Q
-  F -->|全部完成| Z["章节 WAV + ZIP64"]
+  F -->|全部完成| Z["章节 WAV + ZIP（支持 ZIP64）"]
 ```
 
 | 入口 | 负责什么 |
 | --- | --- |
-| [Java SDK](java-client/src/main/java/io/github/rxy13/suisen/SuisenClient.java) | 提交键、类型化任务状态、有限退避、等待截止时间、临时文件下载与 ZIP 检查 |
+| [Java SDK](java-client/src/main/java/io/github/rxy13/suisen/SuisenClient.java) | 提交键、类型化任务状态、有限退避、等待截止时间、流式下载与逐条目 ZIP 大小和 CRC32 校验 |
 | [任务引擎](app/core.py) | 中文/英文分章、短试听优先、并发去重、已完成段落复用、重启恢复、归档 |
 | [模型适配](app/adapters.py) | 演示提示音、语音接口、自选翻译、本地 CustomVoice、规范化为单声道 24 kHz PCM16 |
 | [HTTP 服务](app/server.py) | Bearer/浏览器会话鉴权、任务 API、音频 Range 请求与下载 |
@@ -82,13 +84,15 @@ flowchart LR
 
 在项目根目录按顺序运行。最后一项会自行启动临时服务，用刚打包的 JAR 验证示例，无需手动提供令牌。
 
-本次在 Linux、Python 3.12、JDK 17 和 Maven 3.9 环境验证了 7 项 Python 测试、14 项 Java 测试和提示音模式的命令行联调。未在 Windows 实机、真实模型、GPU 或外部语音服务上验证。
+当前套件含 13 项 Python 测试、17 项 Java 测试和 1 项跨语言联调。3 项 Python 集成测试和跨语言联调会在临时目录中生成演示提示音。[Linux CI](.github/workflows/ci.yml) 使用 Python 3.12、JDK 17 和 Maven，未覆盖 Windows 实机、真实语音模型、GPU 或外部语音服务。
 
 ```bash
 python -m unittest discover -s tests -v
 mvn -f java-client/pom.xml verify
 python tests/java_e2e.py
 ```
+
+**验证记录**　[基线 `5e31f6e` 的 GitHub Actions](https://github.com/rxY13/text-to-audiobook/actions/runs/50441223914) 通过了当时的 7 项 Python 测试、14 项 Java 测试和提示音联调。后续修复在 Linux 本地通过了 10 项无音频 Python 测试和 17 项 Java 测试。此次复核未重跑生成提示音的 3 项 Python 测试和完整联调。
 
 - 12 次并发同键提交只创建一个任务；改变正文会被拒绝，重启后仍可查到原任务。
 - 暂停后重启服务，续做时校验已完成段落没有重写。
@@ -99,4 +103,4 @@ python tests/java_e2e.py
 
 这是面向可信单用户的本地工具。默认仅监听回环地址，持有令牌即可管理连接和读取任务。`data/` 中含明文配置、密钥、正文和生成结果，不能公开。不要将 HTTP 端口直接暴露到公网。远程访问请使用受保护的 HTTPS 入口。
 
-项目尚未指定整体许可证。仓库不含模型权重、训练数据或音色授权。可选引擎补丁来自 HaujetZhao 的 Qwen3-TTS-GGUF，见[上游版本与接入方式](docs/providers.md)和[引擎许可及版权声明](extras/LICENSE.engine)。该声明仅适用于对应的上游内容。
+项目尚未指定整体许可证。仓库不含模型权重、训练数据或音色授权。可选引擎补丁引用了 HaujetZhao 的 Qwen3-TTS-GGUF，见[上游版本与接入方式](docs/providers.md)和[引擎的 MIT 许可及版权声明](extras/LICENSE.engine)。该声明仅适用于对应的上游内容。
