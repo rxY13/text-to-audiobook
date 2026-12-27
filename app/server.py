@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import mimetypes
 import os
+import re
 import socket
 import sys
 import threading
@@ -16,6 +17,8 @@ import webbrowser
 from core import HOME, Settings, Jobs, split_book, IdempotencyConflict
 
 VERSION = '0.1.0'
+ACTIVE = {'queued', 'running', 'pausing', 'cancelling', 'merging'}
+WAIT_SECONDS = 600
 
 class Server(ThreadingHTTPServer):
     daemon_threads = True
@@ -27,6 +30,7 @@ class Server(ThreadingHTTPServer):
         super().server_bind()
 
 class Handler(BaseHTTPRequestHandler):
+    timeout = 60
     server_version = 'TextToAudiobook/' + VERSION
 
     def log_message(self, format, *args):
@@ -48,7 +52,12 @@ class Handler(BaseHTTPRequestHandler):
         size = p.stat().st_size
         start, end, code = 0, size - 1, 200
         rg = self.headers.get('Range', '')
-        if rg.startswith('bytes=') and ',' not in rg:
+        if 'Range' in self.headers:
+            invalid = {'Content-Range': f'bytes */{size}'}
+            if len(self.headers.get_all('Range')) != 1 or not re.fullmatch(
+                    r'bytes=(?:[0-9]{1,20}-[0-9]{0,20}|-[0-9]{1,20})', rg):
+                self.send_json(416, {'error': '无效Range'}, invalid)
+                return
             spec = rg[6:].split('-', 1)
             if spec[0]:
                 start = int(spec[0])
@@ -56,7 +65,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 start = max(0, size - int(spec[1]))
             if start > end or start < 0:
-                self.send_json(416, {'error': '无效Range'})
+                self.send_json(416, {'error': '无效Range'}, invalid)
                 return
             code = 206
         self.send_response(code)
@@ -80,16 +89,17 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.write(data)
                 remaining -= len(data)
 
-    def authenticated(self, query):
+    def credentials(self):
         supplied = self.headers.get('Authorization', '')
         token = supplied[7:] if supplied.startswith('Bearer ') else ''
+        bearer = bool(token)
         if not token:
             try:
                 c = cookies.SimpleCookie(self.headers.get('Cookie', ''))
                 token = c['suisen_session'].value if 'suisen_session' in c else ''
             except cookies.CookieError:
                 token = ''
-        return bool(token) and hmac.compare_digest(token.encode(), self.server.settings.get('token').encode())
+        return bearer, bool(token) and hmac.compare_digest(token.encode(), self.server.settings.get('token').encode())
 
     def read_body(self):
         length = int(self.headers.get('Content-Length', '0'))
@@ -104,11 +114,18 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.dispatch('GET')
 
+    def do_DELETE(self):
+        self.dispatch('DELETE')
+
     def do_POST(self):
         self.dispatch('POST')
 
     def dispatch(self, method):
         try:
+            if 'Transfer-Encoding' in self.headers:
+                self.close_connection = True
+                self.send_json(411, {'error': '需要Content-Length'})
+                return
             self.route(method)
         except (BrokenPipeError, ConnectionResetError):
             pass
@@ -116,10 +133,10 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(404, {'error': '记录不存在'})
         except IdempotencyConflict as e:
             self.send_json(409, {'error': str(e)})
-        except (ValueError, TypeError, json.JSONDecodeError) as e:
+        except ValueError as e:
             self.send_json(400, {'error': str(e)[:400]})
-        except Exception as e:
-            self.send_json(500, {'error': str(e)[:400]})
+        except Exception:
+            self.send_json(500, {'error': '内部服务错误'})
 
     def route(self, method):
         url = urllib.parse.urlsplit(self.path)
@@ -130,10 +147,15 @@ class Handler(BaseHTTPRequestHandler):
         if method == 'GET' and path in ('/', '/index.html', '/app.js', '/style.css'):
             self.send_file(HOME / 'web' / ('index.html' if path == '/' else path[1:]))
             return
-        if method == 'POST':
+        bearer, valid = self.credentials()
+        if not (bearer and valid) or path == '/api/session':
+            if method == 'GET' and path in ('/prepare', '/tts', '/v1/audio/speech') and valid:
+                self.send_json(403, {'error': '需要Bearer鉴权'})
+                return
             # Cookie-authenticated management must be same-origin (no permissive CORS).
             origin = self.headers.get('Origin')
-            if origin and urllib.parse.urlsplit(origin).netloc != self.headers.get('Host'):
+            scheme = 'https' if self.headers.get('X-Forwarded-Proto') == 'https' else 'http'
+            if origin and origin != scheme + '://' + self.headers.get('Host', ''):
                 self.send_json(403, {'error': '不允许跨站请求；接口调用请使用Bearer鉴权'})
                 return
         if method == 'POST' and path == '/api/session':
@@ -145,7 +167,7 @@ class Handler(BaseHTTPRequestHandler):
             cookie = 'suisen_session=' + settings.get('token') + '; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800' + secure
             self.send_json(200, {'ok': True}, {'Set-Cookie': cookie})
             return
-        if not self.authenticated(query):
+        if not valid:
             self.send_json(401, {'error': '请使用访问令牌登录，或发送 Authorization: Bearer TOKEN'})
             return
         if method == 'GET' and path == '/health':
@@ -175,10 +197,13 @@ class Handler(BaseHTTPRequestHandler):
         elif method == 'GET' and path == '/prepare':
             j = jobs.create({'text': query.get('text', ''), 'language': query.get('language', 'zh'), 'kind': 'preview'})
             self.send_json(202, {'job_id': j['id'], **j})
-        elif method == 'POST' and path.startswith('/api/jobs/'):
+        elif method == 'DELETE' and re.fullmatch(r'/api/jobs/[a-f0-9]{32}', path):
+            jobs.delete(path.split('/')[-1])
+            self.send_json(200, {'ok': True})
+        elif method == 'POST' and re.fullmatch(r'/api/jobs/[a-f0-9]{32}/(?:pause|resume|cancel)', path):
             _, _, _, id, action = path.split('/')
             self.send_json(200, jobs.control(id, action))
-        elif method == 'GET' and path.startswith('/api/jobs/'):
+        elif method == 'GET' and re.fullmatch(r'/api/jobs/[a-f0-9]{32}', path):
             id = path.split('/')[3]
             self.send_json(200, jobs.snapshot(id))
         elif method == 'GET' and path == '/status':
@@ -208,8 +233,8 @@ class Handler(BaseHTTPRequestHandler):
             j = jobs.create({'text': p.get('input') or p.get('text', ''), 'profile_id': requested,
                              'language': p.get('language', 'zh'), 'kind': 'preview',
                              'instruct': p.get('instructions', ''), 'gap_ms': 0})
-            deadline = time.monotonic() + 600
-            while jobs.snapshot(j['id'])['status'] in ('queued', 'running', 'merging') and time.monotonic() < deadline:
+            deadline = time.monotonic() + WAIT_SECONDS
+            while jobs.snapshot(j['id'])['status'] in ACTIVE and time.monotonic() < deadline:
                 time.sleep(.1)
             result = jobs.snapshot(j['id'])
             if result['status'] == 'completed':
@@ -218,7 +243,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self.send_file(jobs.root / j['id'] / result['outputs'][0])
             else:
-                self.send_json(504 if result['status'] in ('queued', 'running') else 502,
+                self.send_json(504 if result['status'] in ACTIVE else 502,
                                {'error': result['error'] or '合成尚未完成，可继续查询status', 'job_id': j['id']})
         elif method == 'GET' and path == '/v1/models':
             self.send_json(200, {'object': 'list', 'data': [{'id': p['id'], 'object': 'model', 'owned_by': 'local'}

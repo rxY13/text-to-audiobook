@@ -47,7 +47,9 @@ async function api(url, body) {
           body: JSON.stringify(body),
         },
   );
-  const data = await r.json();
+  const data = await r.json().catch(() => {
+    throw Error('服务未返回有效 JSON（HTTP ' + r.status + '）');
+  });
   if (r.status === 401) {
     if (!$("login-dialog").open) $("login-dialog").showModal();
     throw new Error(data.error || "需要登录");
@@ -214,7 +216,7 @@ $("profile-form").onsubmit = async (e) => {
       voice: $("profile-voice").value,
       api_key: $("profile-key").value,
       clear_key: $("clear-key").checked,
-      timeout: Number($("profile-timeout").value),
+      timeout: Number($("profile-timeout").value || 180),
       template: JSON.parse($("profile-template").value || "{}"),
       extra: JSON.parse($("profile-extra").value || "{}"),
     };
@@ -282,18 +284,26 @@ $("book-file").onchange = async (e) => {
   try {
     if (file.size > 20 * 1024 * 1024) throw Error("文件超过20MB，请分卷导入");
     const data = await file.arrayBuffer();
+    const [a, b, c] = new Uint8Array(data);
+    const encoding = a === 255 && b === 254 ? "utf-16le"
+      : a === 254 && b === 255 ? "utf-16be"
+      : a === 239 && b === 187 && c === 191 ? "utf-8" : null;
     let text;
     try {
-      text = new TextDecoder("utf-8", { fatal: true }).decode(data);
-    } catch {
+      text = new TextDecoder(encoding || "utf-8", { fatal: true }).decode(data);
+    } catch (err) {
+      if (encoding) throw err;
       text = new TextDecoder("gb18030", { fatal: true }).decode(data);
     }
+    if (text.includes("\0")) throw Error("请将文件另存为 UTF-8 文本");
     $("book-text").value = text;
     $("book-title").value = file.name.replace(/\.(txt|md)$/i, "");
     updateCounts();
     toast("已导入文本，尚未开始生成");
   } catch (e) {
     toast("导入失败：" + e.message);
+  } finally {
+    e.target.value = "";
   }
 };
 $("split-preview").onclick = async () => {
@@ -325,6 +335,7 @@ function showPreview(j) {
 }
 async function refreshJobs() {
   jobs = await api("/api/jobs");
+  $("connection").textContent = "服务已连接";
   const short = jobs.filter((j) => j.kind === "preview").slice(0, 8),
     books = jobs.filter((j) => j.kind === "book");
   $("recent-jobs").innerHTML = short.length
@@ -407,11 +418,16 @@ $("restart-server").onclick = async () => {
     await saveSettings();
     const r = await api("/api/restart", {});
     toast("服务正在重启，稍后将打开新端口");
-    setTimeout(
-      () =>
-        (location.href = `${location.protocol}//${location.hostname}:${r.network.port}/`),
-      1700,
-    );
+    setTimeout(async () => {
+      try {
+        const live = await api("/api/config");
+        if (live.active_network.port !== r.network.port)
+          toast("新端口不可用，服务已恢复原端口");
+        await loadConfig();
+      } catch {
+        location.href = location.protocol + "//" + location.hostname + ":" + r.network.port + "/";
+      }
+    }, 1700);
   } catch (e) {
     toast(e.message);
   }

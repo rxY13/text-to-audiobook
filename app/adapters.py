@@ -92,8 +92,13 @@ def request_json(url, body, key='', timeout=180):
                 raise ValueError('单段响应超过128MB，请缩短分段')
             return data
     except urllib.error.HTTPError as e:
+        e.close()
         # Never echo credentials/provider response bodies into client-visible errors.
         raise RuntimeError(f'上游接口返回 HTTP {e.code}，请检查模型名、密钥与接口地址') from None
+
+    except urllib.error.URLError:
+        raise RuntimeError('无法连接上游接口') from None
+
 
 def fill_template(value, fields):
     if isinstance(value, dict):
@@ -224,10 +229,15 @@ class Adapters:
             {'role': 'system', 'content': f'你是文学翻译。将用户文本翻译为{target}，只输出译文，保留称呼、语气与全部信息。不要解释、续写或添加标题。'},
             {'role': 'user', 'content': text}]}
         data = json.loads(request_json(profile['url'], body, profile.get('api_key', ''), int(profile.get('timeout', 180))))
-        result = data['choices'][0]['message']['content'].strip()
-        if not result:
+        try:
+            if not isinstance(data, dict) or 'error' in data or not isinstance(data.get('choices'), list):
+                raise ValueError('翻译接口返回错误')
+            result = data['choices'][0]['message']['content']
+        except (TypeError, IndexError, KeyError):
+            raise ValueError('翻译响应格式错误') from None
+        if not isinstance(result, str) or not result.strip():
             raise ValueError('翻译模型返回空内容')
-        return result
+        return result.strip()
 
     def synthesize(self, profile, text, language, path, instruct=''):
         started = time.monotonic()

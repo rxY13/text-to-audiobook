@@ -12,6 +12,7 @@ import secrets
 import threading
 import time
 import uuid
+from urllib.parse import urlsplit
 import wave
 import zipfile
 from adapters import Adapters, validate_api_key, decoration_only
@@ -34,6 +35,13 @@ def write_json(path, value):
                 time.sleep(.025 * (attempt + 1))
     finally:
         temp.unlink(missing_ok=True)
+
+def integer(value, default):
+    try:
+        return default if value is None else int(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError('需要整数参数') from None
+
 
 def public_profile(p):
     result = copy.deepcopy(p)
@@ -87,16 +95,18 @@ class Settings:
                                      'url', 'model', 'voice', 'timeout', 'template', 'extra') if k in p}
             clean['id'] = old.get('id', uuid.uuid4().hex[:12])
             clean['name'] = str(p.get('name', '')).strip()[:100] or '未命名连接'
+            if 'url' in clean and (not isinstance(clean['url'], str) or urlsplit(clean['url']).username is not None):
+                raise ValueError('接口地址不能包含凭据')
             if kind == 'bundle':
                 if not p.get('base_dir') or not p.get('voice_dir'):
                     raise ValueError('请选择基础模型和训练模型目录')
                 if p.get('acceleration', 'DML') not in ('DML', 'CPU'):
                     raise ValueError('加速模式无效')
-                clean['speaker_id'] = int(p.get('speaker_id', 3000))
+                clean['speaker_id'] = integer(p.get('speaker_id'), 3000)
             else:
                 if not str(p.get('url', '')).startswith(('http://', 'https://')):
                     raise ValueError('请输入完整的HTTP(S)接口地址')
-                clean['timeout'] = max(5, min(1800, int(p.get('timeout', 180))))
+                clean['timeout'] = max(5, min(1800, integer(p.get('timeout'), 180)))
                 if not isinstance(p.get('extra', {}), dict) or not isinstance(p.get('template', {}), dict):
                     raise ValueError('附加参数与请求模板必须是JSON对象')
                 if kind in ('openai', 'translation') and not p.get('model'):
@@ -114,9 +124,9 @@ class Settings:
     def update(self, p):
         with self.lock:
             network = p.get('network', self.value['network'])
-            if network.get('host') not in ('127.0.0.1', '0.0.0.0'):
+            if not isinstance(network, dict) or network.get('host') not in ('127.0.0.1', '0.0.0.0'):
                 raise ValueError('监听地址请选择仅本机或局域网')
-            port = int(network['port'])
+            port = integer(network.get('port'), 0)
             if not 1024 <= port <= 65535:
                 raise ValueError('端口范围为1024–65535')
             default = p.get('default_profile', self.value['default_profile'])
@@ -132,7 +142,7 @@ CHAPTER = re.compile(
 
 def split_book(text, limit=180):
     """No content filtering: headings become chapter boundaries and are also spoken."""
-    limit = max(40, min(400, int(limit)))
+    limit = max(40, min(400, integer(limit, 180)))
     chunks, chapter, title = [], 0, '正文'
     for line in text.replace('\r\n', '\n').replace('\r', '\n').split('\n'):
         line = re.sub(r'^[\s\ufeff\u200b\u2060]+|[\s\ufeff\u200b\u2060]+$', '', line)
@@ -191,7 +201,10 @@ class Jobs:
         for path in self.root.glob('*/job.json'):
             try:
                 j = json.loads(path.read_text('utf-8'))
-                j['chunks'] = json.loads((path.parent / 'chunks.json').read_text('utf-8'))
+                if j['id'] != path.parent.name:
+                    continue
+                if j['status'] != 'completed':
+                    j['chunks'] = json.loads((path.parent / 'chunks.json').read_text('utf-8'))
                 if j['status'] in ('queued', 'running', 'pausing', 'cancelling', 'merging'):
                     j['status'], j['error'] = 'paused', '软件重启，已保留完成段落；点击继续即可'
                     write_json(path, {k: v for k, v in j.items() if k != 'chunks'})
@@ -274,7 +287,7 @@ class Jobs:
         j = {'id': id, 'title': str(payload.get('title') or ('短文试听' if kind == 'preview' else '未命名有声书'))[:100],
              'kind': kind, 'profile': profile, 'profile_name': profile['name'], 'translator': translator,
              'language': language, 'instruct': str(payload.get('instruct', ''))[:1500],
-             'gap_ms': max(0, min(3000, int(payload.get('gap_ms', 250)))),
+             'gap_ms': max(0, min(3000, integer(payload.get('gap_ms'), 250))),
              'created': now, 'updated': now, 'status': 'queued', 'total': len(chunks), 'done': 0,
              'chars': len(text), 'chunks': chunks, 'error': '', 'outputs': [], 'seconds': 0,
              'current_text': '', 'translated': bool(translator)}
@@ -310,6 +323,19 @@ class Jobs:
             return
         self.pending.add(j['id'])
         self.queue.put((0 if j['kind'] == 'preview' else 1, next(self.counter), j['id']))
+
+    def delete(self, id):
+        with self.lock:
+            job = self.jobs[id]
+            if job['status'] not in ('paused', 'cancelled', 'failed', 'completed'):
+                raise ValueError('请先暂停或取消任务')
+            folder = self.root / id
+            removed = self.root.parent / ('.deleted-' + id)
+            folder.rename(removed)
+            del self.jobs[id]
+            if job.get('submission'):
+                self.submissions.pop(job['submission']['key'], None)
+        shutil.rmtree(removed)
 
     def control(self, id, action):
         with self.lock:
@@ -395,6 +421,7 @@ class Jobs:
                     with self.lock:
                         j['status'], j['current_text'] = 'completed', ''
                         self.persist(j)
+                        j.pop('chunks', None)
             except Exception as e:
                 with self.lock:
                     if j['status'] == 'cancelling':
@@ -410,6 +437,8 @@ class Jobs:
 
     def merge(self, j):
         folder = self.root / j['id']
+        total_frames = 0
+        width = max(3, len(str(j['total'])))
         outputs, out, frames, current_chapter = [], None, 0, None
         try:
             for i, chunk in enumerate(j['chunks']):
@@ -421,7 +450,7 @@ class Jobs:
                         part.replace(folder / outputs[-1])
                     current_chapter = chunk['chapter']
                     clean = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', chunk['title'])[:60].rstrip(' .') or '正文'
-                    name = f'{len(outputs) + 1:03d}_{clean}.wav'
+                    name = f'{len(outputs) + 1:0{width}d}_{clean}.wav'
                     outputs.append(name)
                     part = folder / (name + '.part')
                     out = wave.open(str(part), 'wb')
@@ -435,6 +464,7 @@ class Jobs:
                     out.writeframesraw(bytes(gap * 2))
                     count += gap
                 frames += count
+                total_frames += count
         finally:
             if out:
                 out.close()
@@ -450,6 +480,7 @@ class Jobs:
         archive.replace(folder / '有声书.zip')
         with self.lock:
             j['outputs'] = outputs
+            j['seconds'] = total_frames / 24000
 
     def shutdown(self):
         self.stop.set()

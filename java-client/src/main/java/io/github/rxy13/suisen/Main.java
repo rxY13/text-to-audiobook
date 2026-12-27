@@ -44,7 +44,14 @@ public final class Main {
                 String lang = args.length >= 3 ? args[2] : "zh";
                 String key = args.length == 4 ? args[3] : UUID.randomUUID().toString();
                 System.err.println("Idempotency-Key: " + key);
-                Job job = client.submit(path.getFileName().toString(), Files.readString(path),
+                String text;
+                try {
+                    text = Files.readString(path);
+                } catch (java.nio.charset.CharacterCodingException invalid) {
+                    throw new IllegalArgumentException("Please save the input file as UTF-8.", invalid);
+                }
+                if (text.startsWith("\uFEFF")) text = text.substring(1);
+                Job job = client.submit(path.getFileName().toString(), text,
                         lang, System.getenv("SUISEN_PROFILE"), key);
                 // stdout is just the ID, so shells can pass it to export without parsing JSON.
                 System.out.println(job.id());
