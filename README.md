@@ -44,6 +44,16 @@ Remove-Item Env:SUISEN_TOKEN
 
 当前目录会出现 `story.zip`。已有同名文件时，请更换输出名，客户端不会覆盖文件。重做演示前需重新输入令牌。
 
+如果 Windows 上 Java 把中文路径显示成问号，可以通过环境变量传入完整路径。在 PowerShell 中设置好令牌后，运行以下命令。
+
+```powershell
+$env:SUISEN_PATH = '中文 故事.txt'
+$jobId = java -jar java-client/target/suisen.jar submit --env-path zh
+$env:SUISEN_PATH = '导出 结果/story.zip'
+java -jar java-client/target/suisen.jar export $jobId --env-path
+Remove-Item Env:SUISEN_PATH, Env:SUISEN_TOKEN
+```
+
 `submit` 返回后无需保持终端连接。`export` 等到服务端完成归档，再流式下载。长任务也支持 `pause`、`resume` 和 `cancel`。同一个提交键重复提交同一请求会返回原任务；相同键和不同请求返回 HTTP 409。想重新生成，请换键。
 
 客户端会将提交键写到标准错误，方便超时后用原键重试。请使用普通任务标识，勿将令牌、密钥或个人信息用作提交键。粘贴令牌和 API 密钥时请去掉空格与换行。

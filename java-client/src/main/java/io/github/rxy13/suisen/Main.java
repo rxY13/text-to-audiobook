@@ -13,6 +13,7 @@ public final class Main {
             suisen submit FILE [zh|ja|en] [KEY]
             suisen status|pause|resume|cancel ID
             suisen export ID OUTPUT.zip
+            Use --env-path instead of FILE or OUTPUT.zip to read SUISEN_PATH.
             Select a specific TTS connection with SUISEN_PROFILE (optional).
             """;
 
@@ -33,6 +34,13 @@ public final class Main {
         }
     }
 
+    private static Path filePath(String argument) {
+        if (!argument.equals("--env-path")) return Path.of(argument);
+        String path = System.getenv("SUISEN_PATH");
+        if (path == null || path.isBlank()) throw new IllegalArgumentException("Set SUISEN_PATH first.");
+        return Path.of(path);
+    }
+
     private static void run(String[] args) throws Exception {
         if (args.length < 2) throw new IllegalArgumentException(USAGE);
         URI base = URI.create(System.getenv().getOrDefault("SUISEN_URL", "http://127.0.0.1:8796"));
@@ -40,7 +48,7 @@ public final class Main {
         switch (args[0]) {
             case "submit" -> {
                 if (args.length > 4) throw new IllegalArgumentException(USAGE);
-                Path path = Path.of(args[1]);
+                Path path = filePath(args[1]);
                 String lang = args.length >= 3 ? args[2] : "zh";
                 String key = args.length == 4 ? args[3] : UUID.randomUUID().toString();
                 System.err.println("Idempotency-Key: " + key);
@@ -65,7 +73,7 @@ public final class Main {
                     throw new IllegalStateException("Not exporting: " + job.status()
                             + ". Inspect this job in the workbench before resuming.");
                 }
-                System.out.println(client.download(job.id(), Path.of(args[2])));
+                System.out.println(client.download(job.id(), filePath(args[2])));
             }
             default -> throw new IllegalArgumentException(USAGE);
         }

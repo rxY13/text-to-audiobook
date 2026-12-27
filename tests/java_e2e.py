@@ -27,7 +27,14 @@ def main():
             def cli(*args):
                 # Java's console encoding can differ from the file encoding on Windows.
                 # Only submit's machine-readable ASCII ID is part of our stdout contract.
-                result = subprocess.run([*java, *args], capture_output=True, env=env,
+                # Older Windows Java launchers can replace Unicode argv with '?'.
+                # The Windows environment block preserves the original UTF-16 path.
+                child_env = env.copy()
+                if os.name == "nt" and args[0] in ("submit", "export"):
+                    args = list(args)
+                    index = 1 if args[0] == "submit" else 2
+                    child_env["SUISEN_PATH"], args[index] = args[index], "--env-path"
+                result = subprocess.run([*java, *args], capture_output=True, env=child_env,
                                         timeout=30, cwd=work)
                 if result.returncode:
                     raise AssertionError(result.stderr.decode("utf-8", errors="replace"))
@@ -52,6 +59,7 @@ def main():
                 try:
                     first = cli(*args)
                     assert started.wait(5)
+                    assert srv.jobs.snapshot(first)["title"] == story.name
                     assert len(first) == 32 and cli(*args) == first
                     assert len(srv.jobs.list()) == 1
                     assert "pausing" in cli("pause", first)
