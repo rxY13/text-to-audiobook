@@ -54,7 +54,8 @@ def call(srv, path, body=None, *, key=None, login=True, headers=None):
         h["Content-Type"] = "application/json"
     url = f"http://127.0.0.1:{srv.server_port}" + path
     try:
-        response = urllib.request.urlopen(urllib.request.Request(url, data, h), timeout=8)
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        response = opener.open(urllib.request.Request(url, data, h), timeout=8)
     except urllib.error.HTTPError as error:
         response = error
     with response:
@@ -150,7 +151,7 @@ class WorkbenchTest(unittest.TestCase):
     def test_auth_and_key_redaction(self):
         with running(self.data) as srv:
             self.assertEqual(call(srv, "/api/jobs", login=False)[0], 401)
-            self.assertEqual(call(srv, "/api/settings", {}, headers={"Origin": "https://example.invalid"})[0], 403)
+            self.assertEqual(call(srv, "/api/settings", {}, login=False, headers={"Origin": "https://example.invalid"})[0], 403)
             profile = {"kind": "http", "url": "https://example.invalid/tts", "api_key": "test-only"}
             code, saved = call(srv, "/api/profiles", profile)
             self.assertEqual(code, 200)

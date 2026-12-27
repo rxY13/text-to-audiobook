@@ -5,9 +5,12 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import threading
+from unittest.mock import patch
 import zipfile
 
-from test_workbench import ROOT, running
+from test_workbench import ROOT, running, wait_for
+import adapters
 
 
 def main():
@@ -31,18 +34,38 @@ def main():
                 assert env["SUISEN_TOKEN"].encode() not in result.stdout + result.stderr
                 if args[0] == "submit":
                     return result.stdout.decode("ascii").strip()
+                return result.stderr.decode("ascii", errors="replace")
 
-            story = ROOT / "examples/story.txt"
+            story = work / "中文 故事.txt"
+            story.write_text((ROOT / "examples/story.txt").read_text("utf-8-sig"), "utf-8-sig")
             args = ["submit", str(story), "zh", "book-import-42"]
-            first = cli(*args)
-            assert len(first) == 32 and cli(*args) == first
-            assert len(srv.jobs.list()) == 1
-            cli("export", first, "story.zip")
-            with zipfile.ZipFile(work / "story.zip") as archive:
+            started, release = threading.Event(), threading.Event()
+            render = adapters.demo_wav
+
+            def gated(text, path):
+                started.set()
+                if not release.wait(25):
+                    raise TimeoutError("pause was not issued")
+                render(text, path)
+
+            with patch.object(adapters, "demo_wav", gated):
+                try:
+                    first = cli(*args)
+                    assert started.wait(5)
+                    assert len(first) == 32 and cli(*args) == first
+                    assert len(srv.jobs.list()) == 1
+                    assert "pausing" in cli("pause", first)
+                finally:
+                    release.set()
+                wait_for(srv, first, "paused")
+            assert "paused" in cli("status", first)
+            assert "queued" in cli("resume", first)
+            cli("export", first, "导出 结果/story.zip")
+            with zipfile.ZipFile(work / "导出 结果/story.zip") as archive:
                 assert archive.testzip() is None
                 names = [n for n in archive.namelist() if n.endswith(".wav")]
                 assert len(names) == 2 and all(archive.read(n)[:4] == b"RIFF" for n in names)
-                assert archive.read("原文.txt").decode() == story.read_text(encoding="utf-8").strip()
+                assert archive.read("原文.txt").decode() == story.read_bytes().decode("utf-8-sig").strip()
             print(json.dumps({"submissions": 2, "jobs": 1, "chapters": len(names),
                               "zip_crc": "ok", "engine": "demo-tone"}))
 

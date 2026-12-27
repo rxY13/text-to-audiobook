@@ -29,6 +29,10 @@ class SuisenClientTest {
     private final AtomicInteger requests = new AtomicInteger();
     private final AtomicReference<String> requestKey = new AtomicReference<>();
     private final AtomicReference<String> requestBody = new AtomicReference<>();
+    private static final String STATUS = "GET /api/jobs/" + ID;
+    private static final String ZIP = "GET /files/" + ID + "/%E6%9C%89%E5%A3%B0%E4%B9%A6.zip";
+    private final List<String> actual = new java.util.concurrent.CopyOnWriteArrayList<>();
+    private List<String> expected = List.of();
     private HttpServer server;
     private SuisenClient client;
     private final List<Reply> responses = new ArrayList<>();
@@ -40,6 +44,7 @@ class SuisenClientTest {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/", exchange -> {
             try (exchange) {
+                actual.add(exchange.getRequestMethod() + " " + exchange.getRequestURI().toASCIIString());
                 int index = requests.getAndIncrement();
                 requestKey.set(exchange.getRequestHeaders().getFirst("Idempotency-Key"));
                 requestBody.set(new String(exchange.getRequestBody().readAllBytes(), UTF_8));
@@ -66,7 +71,10 @@ class SuisenClientTest {
         client = new SuisenClient(URI.create("http://127.0.0.1:" + server.getAddress().getPort()), "fixture");
     }
 
-    @AfterEach void stop() { server.stop(0); }
+    @AfterEach void stop() {
+        server.stop(0);
+        assertEquals(expected, actual);
+    }
 
     private void snapshot(String status) {
         String json = """
@@ -76,6 +84,7 @@ class SuisenClientTest {
     }
 
     @Test void submitPreservesKeyAndChineseCharacters() throws Exception {
+        expected = List.of("POST /api/jobs");
         snapshot("queued");
         assertEquals(ID, client.submit("测试", "中文内容", "zh", "demo-tone", "request-42").id());
         assertEquals("request-42", requestKey.get());
@@ -84,6 +93,7 @@ class SuisenClientTest {
     }
 
     @Test void transientReadErrorIsRetriedButMergingIsNotCompletion() throws Exception {
+        expected = List.of(STATUS, STATUS, STATUS);
         responses.add(new Reply(503, new byte[0]));
         snapshot("merging");
         snapshot("completed");
@@ -95,6 +105,7 @@ class SuisenClientTest {
     }
 
     @Test void authenticationIsNotRetried() {
+        expected = List.of(STATUS);
         responses.add(new Reply(401, new byte[0]));
         var ex = assertThrows(SuisenClient.ApiException.class,
                 () -> client.await(ID, Duration.ofSeconds(2), j -> {}));
@@ -103,6 +114,7 @@ class SuisenClientTest {
     }
 
     @Test void consecutiveTransientFailuresStopAfterThreeRetries() {
+        expected = List.of(STATUS, STATUS, STATUS, STATUS);
         for (int status : List.of(429, 502, 503, 504)) {
             responses.add(new Reply(status, new byte[0]));
         }
@@ -114,6 +126,7 @@ class SuisenClientTest {
     }
 
     @Test void noImplicitRetryOfWritesOrConflicts() {
+        expected = List.of("POST /api/jobs/" + ID + "/pause", "POST /api/jobs");
         responses.add(new Reply(503, new byte[0]));
         responses.add(new Reply(409, new byte[0]));
         assertThrows(SuisenClient.ApiException.class, () -> client.control(ID, "pause"));
@@ -125,6 +138,7 @@ class SuisenClientTest {
     }
 
     @Test void pausedIsNotSuccessAndDoesNotSpin() throws Exception {
+        expected = List.of(STATUS);
         snapshot("paused");
         assertEquals("paused", client.await(ID, Duration.ofSeconds(2), j -> {}).status());
         assertEquals(1, requests.get());
@@ -136,6 +150,7 @@ class SuisenClientTest {
     }
 
     @Test void corruptArchiveNeverReplacesAUserFile(@TempDir Path dir) throws Exception {
+        this.expected = List.of(ZIP);
         responses.add(new Reply(200, "not a ZIP".getBytes(UTF_8)));
         Path out = dir.resolve("new.zip");
         assertThrows(IOException.class, () -> client.download(ID, out));
@@ -149,6 +164,7 @@ class SuisenClientTest {
     }
 
     @Test void submitDoesNotReplay503() {
+        expected = List.of("POST /api/jobs");
         responses.add(new Reply(503, new byte[0]));
         var error = assertThrows(SuisenClient.ApiException.class,
                 () -> client.submit("A", "B", "en", null, "same-key"));
@@ -157,6 +173,7 @@ class SuisenClientTest {
     }
 
     @Test void slowBodyAfterRetryCannotReportLateCompletion() {
+        expected = List.of(STATUS, STATUS);
         responses.add(new Reply(503, new byte[0]));
         snapshot("completed");
         responses.set(1, new Reply(200, responses.get(1).data(), 2000, 0));
@@ -184,6 +201,7 @@ class SuisenClientTest {
 
     private void failedDownload(Path dir, Reply reply, Class<? extends IOException> expected)
             throws IOException {
+        this.expected = List.of(ZIP);
         responses.add(reply);
         Path out = dir.resolve("book.zip");
         assertThrows(expected, () -> client.download(ID, out, Duration.ofMillis(800)));
@@ -220,6 +238,7 @@ class SuisenClientTest {
     }
 
     @Test void zipWithChapterIsPublished(@TempDir Path dir) throws Exception {
+        this.expected = List.of(ZIP);
         byte[] bytes = chapterZip();
         responses.add(new Reply(200, bytes));
         assertArrayEquals(bytes, Files.readAllBytes(client.download(ID, dir.resolve("book.zip"))));
@@ -236,5 +255,76 @@ class SuisenClientTest {
                 () -> new SuisenClient(URI.create("http://example.invalid"), "fixture"));
         assertThrows(IllegalArgumentException.class, () -> client.status("../api/settings"));
         assertEquals(0, requests.get());
+    }
+
+    @Test void timeoutRecoversUnderPrefix() throws Exception {
+        expected = List.of("GET /proxy/api/jobs/" + ID, "GET /proxy/api/jobs/" + ID);
+        new SuisenClient(URI.create("https://host.example/subpath/"), "fixture");
+        var base = URI.create("HTTP://LOCALHOST:" + server.getAddress().getPort() + "/proxy/");
+        var shortPoll = new SuisenClient(base, "fixture", Duration.ofMillis(500));
+        snapshot("completed");
+        responses.add(0, new Reply(200, responses.get(0).data(), 650, 0));
+        assertEquals("completed", shortPoll.await(ID, Duration.ofSeconds(5), j -> {}).status());
+    }
+
+    @Test void connectionRefusalRecovers() throws Exception {
+        server.stop(0);
+        startWithoutListening();
+        expected = List.of(STATUS);
+        var starter = new Thread(() -> {
+            try {
+                Thread.sleep(400);
+                server.bind(address, 0);
+                server.start();
+            } catch (IOException e) {
+                throw new java.io.UncheckedIOException(e);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
+        starter.start();
+        assertEquals("completed", client.await(ID, Duration.ofSeconds(7), j -> {}).status());
+        starter.join(2000);
+    }
+
+    private void startWithoutListening() throws IOException {
+        try (var probe = new java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))) {
+            client = new SuisenClient(URI.create("http://127.0.0.1:" + probe.getLocalPort()), "fixture");
+            address = new InetSocketAddress("127.0.0.1", probe.getLocalPort());
+        }
+        server = HttpServer.create();
+        snapshot("completed");
+        server.createContext("/", exchange -> {
+            try (exchange) {
+                actual.add(exchange.getRequestMethod() + " " + exchange.getRequestURI().toASCIIString());
+                byte[] data = responses.get(0).data();
+                exchange.sendResponseHeaders(200, data.length);
+                exchange.getResponseBody().write(data);
+            }
+        });
+    }
+
+    private InetSocketAddress address;
+
+    @Test void interruptedDownloadPreservesException(@TempDir Path dir) throws Exception {
+        this.expected = List.of(ZIP);
+        responses.add(new Reply(200, chapterZip(), 1500, 0));
+        var failure = new AtomicReference<Exception>();
+        Thread download = new Thread(() -> {
+            try {
+                client.download(ID, dir.resolve("output.zip"));
+            } catch (Exception e) {
+                failure.set(e);
+            }
+        });
+        download.start();
+        for (int n = 0; actual.isEmpty() && n < 200; n++) Thread.sleep(10);
+        Thread.sleep(100);
+        download.interrupt();
+        download.join(3000);
+        assertInstanceOf(InterruptedException.class, failure.get());
+        try (var files = Files.list(dir)) {
+            assertEquals(0, files.count());
+        }
     }
 }

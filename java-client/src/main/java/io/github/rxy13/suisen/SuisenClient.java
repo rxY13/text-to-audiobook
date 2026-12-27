@@ -37,7 +37,14 @@ public final class SuisenClient {
     private final String token;
     private final HttpClient http;
 
+    private final Duration pollTimeout;
+
     public SuisenClient(URI base, String token) {
+        this(base, token, REQUEST_TIMEOUT);
+    }
+
+    SuisenClient(URI base, String token, Duration pollTimeout) {
+        this.pollTimeout = pollTimeout;
         if (base.getHost() == null || base.getUserInfo() != null || base.getQuery() != null
                 || base.getFragment() != null || !base.getRawPath().matches("[a-zA-Z0-9_./~-]*")
                 || !base.normalize().equals(base) || base.getPath().contains("..")) {
@@ -133,7 +140,7 @@ public final class SuisenClient {
             long left = budget.toNanos() - (System.nanoTime() - start);
             if (left <= 0) throw new HttpTimeoutException("Job still pending: " + id);
             try {
-                Job state = status(id, Duration.ofNanos(Math.min(left, REQUEST_TIMEOUT.toNanos())));
+                Job state = status(id, Duration.ofNanos(Math.min(left, pollTimeout.toNanos())));
                 if (System.nanoTime() - start >= budget.toNanos()) {
                     throw new HttpTimeoutException("Job wait expired: " + id);
                 }

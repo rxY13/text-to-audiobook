@@ -84,20 +84,22 @@ flowchart LR
 
 在项目根目录按顺序运行。最后一项会自行启动临时服务，用刚打包的 JAR 验证示例，无需手动提供令牌。
 
-当前套件含 13 项 Python 测试、17 项 Java 测试和 1 项跨语言联调。3 项 Python 集成测试和跨语言联调会在临时目录中生成演示提示音。[Linux CI](.github/workflows/ci.yml) 使用 Python 3.12、JDK 17 和 Maven，未覆盖 Windows 实机、真实语音模型、GPU 或外部语音服务。
+当前套件含 19 项 Python 测试、20 项 Java 测试、1 项前端回归和 1 项跨语言联调。[CI](.github/workflows/ci.yml) 配置了 Ubuntu 和 Windows，使用 Python 3.12、JDK 17、Maven 和 Node.js。音频测试使用临时目录、提示音和合成的 WAV 样本，无需 GPU、模型权重或外部语音服务。
 
 ```bash
+python -m pip install numpy soundfile
+node tests/web.test.cjs
 python -m unittest discover -s tests -v
 mvn -f java-client/pom.xml verify
 python tests/java_e2e.py
 ```
 
-**验证记录**　[基线 `5e31f6e` 的 GitHub Actions](https://github.com/rxY13/text-to-audiobook/actions/runs/50441223914) 通过了当时的 7 项 Python 测试、14 项 Java 测试和提示音联调。后续修复在 Linux 本地通过了 10 项无音频 Python 测试和 17 项 Java 测试。此次复核未重跑生成提示音的 3 项 Python 测试和完整联调。
+**验证记录**　[基线 `5e31f6e` 的 GitHub Actions](https://github.com/rxY13/text-to-audiobook/actions/runs/50441223914) 通过了当时的 7 项 Python 测试、14 项 Java 测试和提示音联调。后续修复在 Linux 本地通过了 10 项无音频 Python 测试和 17 项 Java 测试。
 
 - 12 次并发同键提交只创建一个任务；改变正文会被拒绝，重启后仍可查到原任务。
 - 暂停后重启服务，续做时校验已完成段落没有重写。
 - 542,400 字符的合成测试文本分为 3,300 段，核对正文拼接结果。**该数字是分段测试，不是整本语音合成吞吐量。**
-- Java 端测试包括 503 退避、401 不重试、非幂等写入不自动重放、超时与损坏归档。跨语言测试启动临时 Python 服务，调用 Java CLI 两次提交并下载同一个两章测试包。
+- Java 端测试包括 503 退避、401 不重试、非幂等写入不自动重放、超时与损坏归档。跨语言测试启动临时 Python 服务，用 Java CLI 重复提交带 UTF-8 BOM 的文本，暂停、查询、恢复后导出两章，校验 ZIP 和原文。
 
 ## 运行注意
 
