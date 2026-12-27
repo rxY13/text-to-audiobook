@@ -132,9 +132,9 @@ def canonical_wav(data, path):
         raise ValueError('接口返回空音频或非法采样值')
     audio = audio.mean(axis=1)
     if rate != 24000:
-        n = round(len(audio) * 24000 / rate)
+        n = max(1, round(len(audio) * 24000 / rate))
         audio = np.interp(np.arange(n) * rate / 24000, np.arange(len(audio)), audio).astype(np.float32)
-    sf.write(str(path), audio, 24000, subtype='PCM_16', format='WAV')
+    sf.write(str(path), np.clip(audio, -1, 1), 24000, subtype='PCM_16', format='WAV')
 
 class LocalRenderer:
     def __init__(self, profile):
@@ -261,8 +261,11 @@ class Adapters:
             canonical_wav(audio, path)
             info = {'mode': profile['kind'], 'profile': profile['name']}
         # Local result.save may be float WAV; convert once to the common book format.
-        with wave.open(str(path), 'rb') as w:
-            compatible = (w.getnchannels(), w.getsampwidth(), w.getframerate()) == (1, 2, 24000)
+        try:
+            with wave.open(str(path), 'rb') as w:
+                compatible = (w.getnchannels(), w.getsampwidth(), w.getframerate()) == (1, 2, 24000)
+        except wave.Error:
+            compatible = False
         if not compatible:
             canonical_wav(path.read_bytes(), path)
         return {'tts_text': spoken, 'elapsed': round(time.monotonic() - started, 3), **info}

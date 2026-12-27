@@ -4,6 +4,7 @@ import copy
 import hashlib
 import itertools
 import json
+import logging
 import queue
 import re
 import secrets
@@ -20,8 +21,18 @@ DATA = HOME / 'data'
 def write_json(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_suffix(path.suffix + '.tmp')
-    temp.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding='utf-8')
-    temp.replace(path)
+    try:
+        temp.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding='utf-8')
+        for attempt in range(4):
+            try:
+                temp.replace(path)
+                return
+            except PermissionError:
+                if attempt == 3:
+                    raise
+                time.sleep(.025 * (attempt + 1))
+    finally:
+        temp.unlink(missing_ok=True)
 
 def public_profile(p):
     result = copy.deepcopy(p)
@@ -318,15 +329,14 @@ class Jobs:
                 _, _, id = self.queue.get(timeout=.5)
             except queue.Empty:
                 continue
-            j = self.jobs[id]
-            with self.lock:
-                self.pending.discard(id)
-                if j['status'] != 'queued':
-                    self.queue.task_done()
-                    continue
-                j['status'] = 'running'
-                self.persist(j)
             try:
+                with self.lock:
+                    self.pending.discard(id)
+                    j = self.jobs.get(id)
+                    if not j or j['status'] != 'queued':
+                        continue
+                    j['status'] = 'running'
+                    self.persist(j)
                 folder = self.root / id
                 i = j['done']
                 if i < j['total']:
@@ -374,7 +384,10 @@ class Jobs:
                         j['status'], j['error'] = 'cancelled', ''
                     else:
                         j['status'], j['error'] = 'failed', str(e)[:500]
-                    self.persist(j)
+                    try:
+                        self.persist(j)
+                    except OSError:
+                        logging.exception('Could not save failed job %s', id)
             finally:
                 self.queue.task_done()
 

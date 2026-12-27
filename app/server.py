@@ -19,7 +19,12 @@ VERSION = '0.1.0'
 
 class Server(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    allow_reuse_address = os.name != 'nt'
+
+    def server_bind(self):
+        if os.name == 'nt':
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
 class Handler(BaseHTTPRequestHandler):
     server_version = 'TextToAudiobook/' + VERSION
@@ -144,7 +149,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(401, {'error': '请使用访问令牌登录，或发送 Authorization: Bearer TOKEN'})
             return
         if method == 'GET' and path == '/health':
-            self.send_json(200, {'status': 'ok', 'version': VERSION, 'engine': jobs.adapter.active_info})
+            alive = jobs.thread.is_alive()
+            self.send_json(200 if alive else 503, {'status': 'ok' if alive else 'offline', 'version': VERSION, 'engine': jobs.adapter.active_info})
         elif method == 'GET' and path == '/api/config':
             info = settings.public()
             info['active_network'] = {'host': self.server.server_address[0], 'port': self.server.server_address[1]}
@@ -227,6 +233,23 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.send_json(404, {'error': '接口不存在'})
 
+def lock_data(data):
+    data.mkdir(parents=True, exist_ok=True)
+    handle = (data / '.server.lock').open('a+b')
+    try:
+        if os.name == 'nt':
+            import msvcrt
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        handle.close()
+        raise RuntimeError('数据目录已被占用') from exc
+    return handle
+
+
 def main():
     for output in (sys.stdout, sys.stderr):
         if hasattr(output, 'reconfigure'):
@@ -236,13 +259,27 @@ def main():
     ap.add_argument('--data-dir', type=Path, help='隔离的数据目录，默认软件/data')
     ap.add_argument('--port', type=int, help='仅本次启动覆盖端口')
     args = ap.parse_args()
-    settings = Settings(args.data_dir.resolve()) if args.data_dir else Settings()
+    data = (args.data_dir or HOME / 'data').resolve()
+    with lock_data(data):
+        serve(args, Settings(data))
+
+
+def serve(args, settings):
+    previous = None
     os.environ['SUISEN_LOG_DIR'] = str(settings.data / 'logs')
     jobs = Jobs(settings)
     try:
         while True:
             net = settings.value['network']
-            server = Server((net['host'], net['port'] if args.port is None else args.port), Handler)
+            try:
+                server = Server((net['host'], net['port'] if args.port is None else args.port), Handler)
+            except OSError:
+                if previous is None:
+                    raise
+                server = Server(previous, Handler)
+                settings.update({'network': {'host': previous[0], 'port': previous[1]}})
+                print('绑定失败，已恢复原监听地址', flush=True)
+            previous = server.server_address
             server.settings, server.jobs, server.restart = settings, jobs, False
             url = f'http://127.0.0.1:{server.server_port}/'
             print('\n文本转有声书 ' + VERSION, flush=True)
