@@ -172,16 +172,19 @@ class SuisenClientTest {
         assertEquals(1, requests.get());
     }
 
-    @Test void slowBodyAfterRetryCannotReportLateCompletion() {
-        expected = List.of(STATUS, STATUS);
+    @Test void slowBodyAfterRetryCannotReportLateCompletion() throws Exception {
+        expected = List.of(STATUS, STATUS, STATUS);
+        // Establish the loopback connection before measuring the retry budget.
+        snapshot("queued");
         responses.add(new Reply(503, new byte[0]));
         snapshot("completed");
-        responses.set(1, new Reply(200, responses.get(1).data(), 2000, 0));
+        responses.set(2, new Reply(200, responses.get(2).data(), 2000, 0));
+        assertEquals("queued", client.status(ID).status());
         long start = System.nanoTime();
         assertThrows(HttpTimeoutException.class,
                 () -> client.await(ID, Duration.ofMillis(800), job -> fail("late progress")));
         assertTrue(System.nanoTime() - start < Duration.ofMillis(1600).toNanos());
-        assertEquals(2, requests.get());
+        assertEquals(3, requests.get());
     }
 
     private static byte[] chapterZip(String... precedingEntries) throws IOException {
