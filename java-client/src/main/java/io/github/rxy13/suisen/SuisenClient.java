@@ -6,6 +6,8 @@ import com.google.gson.annotations.SerializedName;
 
 import java.io.IOException;
 import java.net.URI;
+import java.net.SocketException;
+import java.util.Locale;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -37,11 +39,14 @@ public final class SuisenClient {
 
     public SuisenClient(URI base, String token) {
         if (base.getHost() == null || base.getUserInfo() != null || base.getQuery() != null
-                || base.getFragment() != null || !Set.of("", "/").contains(base.getPath())) {
-            throw new IllegalArgumentException("Expected a server origin, not a path or credentials");
+                || base.getFragment() != null || !base.getRawPath().matches("[a-zA-Z0-9_./~-]*")
+                || !base.normalize().equals(base) || base.getPath().contains("..")) {
+            throw new IllegalArgumentException("Invalid server address or path");
         }
-        boolean loopback = Set.of("localhost", "127.0.0.1", "[::1]").contains(base.getHost());
-        if (!"https".equals(base.getScheme()) && !(loopback && "http".equals(base.getScheme()))) {
+        String host = base.getHost().toLowerCase(Locale.ROOT);
+        String scheme = base.getScheme().toLowerCase(Locale.ROOT);
+        boolean loopback = Set.of("localhost", "127.0.0.1", "[::1]").contains(host);
+        if (!"https".equals(scheme) && !(loopback && "http".equals(scheme))) {
             throw new IllegalArgumentException("Use HTTPS outside loopback");
         }
         if (token == null || token.isBlank()) {
@@ -51,7 +56,9 @@ public final class SuisenClient {
         if (!token.matches("[!-~]+")) {
             throw new IllegalArgumentException("SUISEN_TOKEN must contain only visible ASCII characters");
         }
-        this.base = base;
+        String path = base.getRawPath();
+        this.base = URI.create(scheme + "://" + host + (base.getPort() < 0 ? "" : ":" + base.getPort())
+                + path + (path.endsWith("/") ? "" : "/"));
         this.token = token;
         this.http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5))
                 .followRedirects(HttpClient.Redirect.NEVER).build();
@@ -60,12 +67,14 @@ public final class SuisenClient {
     public static final class ApiException extends IOException {
         private final int status;
 
-        ApiException(int status) {
+        ApiException(int status) { this(status, ""); }
+
+        ApiException(int status, String detail) {
             super("Text to Audiobook HTTP " + status + switch (status) {
                 case 401 -> ": check SUISEN_TOKEN";
                 case 409 -> ": submission key conflict or job not ready";
                 default -> "";
-            });
+            } + detail);
             this.status = status;
         }
 
@@ -133,6 +142,9 @@ public final class SuisenClient {
                 if (!state.active()) return state;
                 delayMs = state.done() == previous ? Math.min(delayMs * 2, 3000) : 250;
                 previous = state.done();
+            } catch (SocketException | HttpTimeoutException failure) {
+                if (++retries > 3) throw failure;
+                delayMs = 250L << (retries - 1);
             } catch (ApiException failure) {
                 if (!TRANSIENT.contains(failure.status()) || ++retries > 3) throw failure;
                 delayMs = 250L << (retries - 1);
@@ -161,8 +173,26 @@ public final class SuisenClient {
             if (response.statusCode() != 200) throw new ApiException(response.statusCode());
             verifyArchive(part);
             return Files.move(part, out);
-        } finally {
-            Files.deleteIfExists(part);
+        } catch (IOException | InterruptedException | RuntimeException failure) {
+            for (int attempt = 0; ; attempt++) {
+                try {
+                    Files.deleteIfExists(part);
+                    break;
+                } catch (IOException cleanup) {
+                    if (attempt == 3) {
+                        failure.addSuppressed(cleanup);
+                        break;
+                    }
+                    try {
+                        Thread.sleep(25L << attempt);
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        failure.addSuppressed(interrupted);
+                        break;
+                    }
+                }
+            }
+            throw failure;
         }
     }
 
@@ -212,13 +242,25 @@ public final class SuisenClient {
     }
 
     private HttpRequest.Builder request(String path, Duration timeout) {
-        return HttpRequest.newBuilder(base.resolve(path)).timeout(timeout)
+        return HttpRequest.newBuilder(base.resolve(path.substring(1))).timeout(timeout)
                 .header("Authorization", "Bearer " + token);
+    }
+
+    private String errorSummary(String body) {
+        if (body.length() > 4096) return "";
+        try {
+            var error = com.google.gson.JsonParser.parseString(body).getAsJsonObject().get("error");
+            if (error == null || !error.isJsonPrimitive() || !error.getAsJsonPrimitive().isString()) return "";
+            String text = error.getAsString().replace(token, "***").replaceAll("[\\p{C}\\p{Z}]+", " ").strip();
+            return text.isEmpty() ? "" : ": " + text.substring(0, Math.min(160, text.length()));
+        } catch (JsonParseException | IllegalStateException ignored) {
+            return "";
+        }
     }
 
     private Job readJob(HttpRequest request) throws IOException, InterruptedException {
         var response = receive(request, BodyHandlers.ofString(UTF_8));
-        if (response.statusCode() / 100 != 2) throw new ApiException(response.statusCode());
+        if (response.statusCode() / 100 != 2) throw new ApiException(response.statusCode(), errorSummary(response.body()));
         try {
             Job job = JSON.fromJson(response.body(), Job.class);
             if (job == null) throw new IOException("Empty job response");

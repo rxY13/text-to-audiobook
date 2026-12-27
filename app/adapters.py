@@ -18,7 +18,7 @@ import wave
 HOME = Path(__file__).resolve().parents[1]
 PAIRS = {'“': '”', '‘': '’', '「': '」', '『': '』'}
 BOUNDARY = '\ufeff\u200b\u2060'
-DECORATION = frozenset('…⋯—–.,，。!！?？:：;；、~～“”‘’「」『』（）()【】[]《》〈〉{}｛｝\'"')
+DECORATION = frozenset('-*_=#＊※★☆◆◇…⋯—–.,，。!！?？:：;；、~～“”‘’「」『』（）()【】[]《》〈〉{}｛｝\'"')
 
 def normalize_text(text, language):
     if language == 'ja':
@@ -138,7 +138,9 @@ def canonical_wav(data, path):
 
 class LocalRenderer:
     def __init__(self, profile):
-        sys.path.insert(0, str(HOME / 'vendor'))
+        vendor = str(HOME / 'vendor')
+        if vendor not in sys.path:
+            sys.path.insert(0, vendor)
         try:
             from qwen3_tts_gguf.inference import TTSEngine, TTSConfig
         except ImportError as exc:
@@ -172,20 +174,23 @@ class LocalRenderer:
                                     llm_use_gpu=provider != 'CPU', chunk_size=12, subprocess_decoder=False)
         finally:
             logger.removeHandler(handler)
-        if not self.engine.ready:
-            raise RuntimeError('本地模型加载失败，请查看 data/logs 与 vendor/log；未回退到其他模型')
-        active = self.engine.decoder._dec.active_provider
-        if provider == 'DML' and active != 'DmlExecutionProvider':
+        try:
+            if not self.engine.ready:
+                raise RuntimeError('本地模型加载失败，请查看 data/logs 与 vendor/log；未回退到其他模型')
+            active = self.engine.decoder._dec.active_provider
+            if provider == 'DML' and active != 'DmlExecutionProvider':
+                raise RuntimeError('没有实际启用DirectML；请更新显卡驱动，或手动选择CPU模式')
+            if provider == 'DML' and (len(offloads) != 2 or not all(n == total and n > 0 for n, total in offloads)):
+                raise RuntimeError('未确认Talker和Predictor完整GPU卸载；已停止，未静默回退CPU')
+            self.info = {'decoder': active, 'talker': 'Vulkan' if provider == 'DML' else 'CPU',
+                         'speaker_id': self.speaker, 'model_name': vp['name'],
+                         'gpu_layers': [f'{n}/{total}' for n, total in offloads]}
+            self.stream = self.engine.create_stream(n_ctx=2048)
+            self.config = TTSConfig
+
+        except Exception:
             self.engine.shutdown()
-            raise RuntimeError('没有实际启用DirectML；请更新显卡驱动，或手动选择CPU模式')
-        if provider == 'DML' and (len(offloads) != 2 or not all(n == total and n > 0 for n, total in offloads)):
-            self.engine.shutdown()
-            raise RuntimeError('未确认Talker和Predictor完整GPU卸载；已停止，未静默回退CPU')
-        self.info = {'decoder': active, 'talker': 'Vulkan' if provider == 'DML' else 'CPU',
-                     'speaker_id': self.speaker, 'model_name': vp['name'],
-                     'gpu_layers': [f'{n}/{total}' for n, total in offloads]}
-        self.stream = self.engine.create_stream(n_ctx=2048)
-        self.config = TTSConfig
+            raise
 
     def render(self, text, language, path, instruct=''):
         import numpy as np
@@ -201,9 +206,10 @@ class LocalRenderer:
         return dict(self.info)
 
     def close(self):
-        self.stream.join()
-        del self.stream
-        self.engine.shutdown()
+        try:
+            self.stream.join()
+        finally:
+            self.engine.shutdown()
 
 class Adapters:
     def __init__(self):
@@ -238,6 +244,7 @@ class Adapters:
             with self.lock:
                 key = json.dumps(profile, sort_keys=True)
                 if key != self.local_key:
+                    self.active_info = {'status': '尚未加载'}
                     if self.local:
                         self.local.close()
                         self.local, self.local_key = None, None

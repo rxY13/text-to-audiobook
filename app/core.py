@@ -6,6 +6,7 @@ import itertools
 import json
 import logging
 import queue
+import shutil
 import re
 import secrets
 import threading
@@ -13,7 +14,7 @@ import time
 import uuid
 import wave
 import zipfile
-from adapters import Adapters, validate_api_key
+from adapters import Adapters, validate_api_key, decoration_only
 
 HOME = Path(__file__).resolve().parents[1]
 DATA = HOME / 'data'
@@ -56,6 +57,10 @@ class Settings:
                           'token': secrets.token_urlsafe(32), 'default_profile': 'demo-tone',
                           'profiles': [{'id': 'demo-tone', 'name': '离线演示 · 提示音（非人声）', 'kind': 'demo'}]}
             write_json(self.path, self.value)
+
+    def get(self, key):
+        with self.lock:
+            return copy.deepcopy(self.value[key])
 
     def public(self):
         with self.lock:
@@ -121,20 +126,23 @@ class Settings:
             self.value['default_profile'] = default
             write_json(self.path, self.value)
 
-CHAPTER = re.compile(r'^(?:第[零〇一二三四五六七八九十百千万两\d]+[章节卷回部].{0,80}|(?:chapter|part)\s+\d+.{0,80}|[序终尾]章.{0,40})$', re.I)
+CHAPTER = re.compile(
+    r'^(?:#{1,6}\s+)?(?:第[零〇一二三四五六七八九十百千万两\d]+[章节卷回部話]|'
+    r'(?:chapter|part)\s+\d+|[序终尾]章|楔子|序幕|尾声|番外)(?:[\s:：、—-][^，。！？!?]{0,80})?$', re.I)
 
 def split_book(text, limit=180):
     """No content filtering: headings become chapter boundaries and are also spoken."""
     limit = max(40, min(400, int(limit)))
     chunks, chapter, title = [], 0, '正文'
     for line in text.replace('\r\n', '\n').replace('\r', '\n').split('\n'):
-        line = line.strip('\ufeff \t')
+        line = re.sub(r'^[\s\ufeff\u200b\u2060]+|[\s\ufeff\u200b\u2060]+$', '', line)
         if not line:
             continue
         if CHAPTER.match(line):
             chapter += 1
             title = line[:90]
-        pieces = re.findall(r'[^。！？!?；;]*[。！？!?；;]+[”’」』]*|[^。！？!?；;]+', line)
+        sentences = re.findall(r'[^。！？!?；;]*[。！？!?；;]+[”’」』]*|[^。！？!?；;]+', line)
+        pieces = (part for sentence in sentences for part in re.split(r'(?<=[.,] )', sentence))
         pending = ''
         for piece in pieces:
             if pending and len(pending) + len(piece) > limit:
@@ -201,6 +209,10 @@ class Jobs:
             return {k: copy.deepcopy(v) for k, v in j.items()
                     if k not in ('chunks', 'profile', 'translator', 'submission')}
 
+    def snapshot(self, id):
+        with self.lock:
+            return self.public(self.jobs[id])
+
     def list(self):
         with self.lock:
             return [self.public(j) for j in sorted(self.jobs.values(), key=lambda x: x['created'], reverse=True)]
@@ -243,7 +255,7 @@ class Jobs:
         language = payload.get('language', 'zh')
         if language not in ('zh', 'ja', 'en'):
             raise ValueError('语言请选择zh、ja或en')
-        profile = self.settings.profile(payload.get('profile_id') or self.settings.value['default_profile'])
+        profile = self.settings.profile(payload.get('profile_id') or self.settings.get('default_profile'))
         if profile['kind'] == 'translation':
             raise ValueError('请选择语音模型，不是翻译模型')
         translator = None
@@ -278,9 +290,13 @@ class Jobs:
                     return self.public(existing)
                 j['submission'] = submission
             folder.mkdir()
-            (folder / 'source.txt').write_text(text, encoding='utf-8', newline='')
-            write_json(folder / 'chunks.json', chunks)
-            self.persist(j)
+            try:
+                (folder / 'source.txt').write_text(text, encoding='utf-8', newline='')
+                write_json(folder / 'chunks.json', chunks)
+                self.persist(j)
+            except Exception:
+                shutil.rmtree(folder, ignore_errors=True)
+                raise
             self.jobs[id] = j
             if submission:
                 self.submissions[submission['key']] = id
@@ -342,10 +358,11 @@ class Jobs:
                 if i < j['total']:
                     chunk = j['chunks'][i]
                     text = chunk['text']
-                    j['current_text'] = text[:200]
-                    self.persist(j)
+                    with self.lock:
+                        j['current_text'] = text[:200]
+                        self.persist(j)
                     translated = folder / f'{i:06d}.translated.txt'
-                    if j['translator']:
+                    if j['translator'] and not decoration_only(text):
                         if translated.exists():
                             text = translated.read_text('utf-8')
                         else:
@@ -401,11 +418,13 @@ class Jobs:
                 if out is None or chunk['chapter'] != current_chapter or frames + count + 72000 > 24000 * 60 * 80:
                     if out:
                         out.close()
+                        part.replace(folder / outputs[-1])
                     current_chapter = chunk['chapter']
                     clean = re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_', chunk['title'])[:60].rstrip(' .') or '正文'
                     name = f'{len(outputs) + 1:03d}_{clean}.wav'
                     outputs.append(name)
-                    out = wave.open(str(folder / name), 'wb')
+                    part = folder / (name + '.part')
+                    out = wave.open(str(part), 'wb')
                     out.setparams((1, 2, 24000, 0, 'NONE', 'not compressed'))
                     frames = 0
                 with wave.open(str(source), 'rb') as src:
@@ -419,14 +438,18 @@ class Jobs:
         finally:
             if out:
                 out.close()
+        part.replace(folder / outputs[-1])
         # ZIP64 and chapter-sized WAVs avoid the RIFF 4GB limit of full novels.
-        with zipfile.ZipFile(folder / '有声书.zip', 'w', zipfile.ZIP_STORED, allowZip64=True) as z:
+        archive = folder / '有声书.zip.part'
+        with zipfile.ZipFile(archive, 'w', zipfile.ZIP_STORED, allowZip64=True) as z:
             for name in outputs:
                 z.write(folder / name, name)
             z.write(folder / 'source.txt', '原文.txt')
             for p in sorted(folder.glob('*.translated.txt')):
                 z.write(p, '译文/' + p.name)
-        j['outputs'] = outputs
+        archive.replace(folder / '有声书.zip')
+        with self.lock:
+            j['outputs'] = outputs
 
     def shutdown(self):
         self.stop.set()

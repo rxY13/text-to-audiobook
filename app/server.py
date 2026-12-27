@@ -89,7 +89,7 @@ class Handler(BaseHTTPRequestHandler):
                 token = c['suisen_session'].value if 'suisen_session' in c else ''
             except cookies.CookieError:
                 token = ''
-        return bool(token) and hmac.compare_digest(token.encode(), self.server.settings.value['token'].encode())
+        return bool(token) and hmac.compare_digest(token.encode(), self.server.settings.get('token').encode())
 
     def read_body(self):
         length = int(self.headers.get('Content-Length', '0'))
@@ -138,11 +138,11 @@ class Handler(BaseHTTPRequestHandler):
                 return
         if method == 'POST' and path == '/api/session':
             p = self.read_body()
-            if not hmac.compare_digest(str(p.get('token', '')).encode(), settings.value['token'].encode()):
+            if not hmac.compare_digest(str(p.get('token', '')).encode(), settings.get('token').encode()):
                 self.send_json(401, {'error': '访问令牌不正确'})
                 return
             secure = '; Secure' if self.headers.get('X-Forwarded-Proto') == 'https' else ''
-            cookie = 'suisen_session=' + settings.value['token'] + '; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800' + secure
+            cookie = 'suisen_session=' + settings.get('token') + '; Path=/; HttpOnly; SameSite=Strict; Max-Age=604800' + secure
             self.send_json(200, {'ok': True}, {'Set-Cookie': cookie})
             return
         if not self.authenticated(query):
@@ -180,12 +180,12 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(200, jobs.control(id, action))
         elif method == 'GET' and path.startswith('/api/jobs/'):
             id = path.split('/')[3]
-            self.send_json(200, jobs.public(jobs.jobs[id]))
+            self.send_json(200, jobs.snapshot(id))
         elif method == 'GET' and path == '/status':
-            j = jobs.public(jobs.jobs[query.get('id') or query.get('job_id')])
+            j = jobs.snapshot(query.get('id') or query.get('job_id'))
             self.send_json(200, {**j, 'ready': j['status'] == 'completed', 'audio_url': '/audio?id=' + j['id']})
         elif method == 'GET' and path == '/audio':
-            j = jobs.jobs[query.get('id') or query.get('job_id')]
+            j = jobs.snapshot(query.get('id') or query.get('job_id'))
             if j['status'] != 'completed':
                 self.send_json(409, {'error': '音频尚未完成', 'status': j['status']})
                 return
@@ -195,23 +195,23 @@ class Handler(BaseHTTPRequestHandler):
             if len(parts) != 4:
                 raise ValueError('无效文件路径')
             id, name = parts[2], urllib.parse.unquote(parts[3])
-            j = jobs.jobs[id]
+            j = jobs.snapshot(id)
             allowed = j['outputs'] + (['有声书.zip'] if j['status'] == 'completed' else [])
             if name not in allowed:
                 raise KeyError(name)
             self.send_file(jobs.root / id / name, query.get('download') == '1')
         elif path in ('/tts', '/v1/audio/speech') and method in ('GET', 'POST'):
             p = query if method == 'GET' else self.read_body()
-            requested = p.get('profile_id') or p.get('model') or settings.value['default_profile']
+            requested = p.get('profile_id') or p.get('model') or settings.get('default_profile')
             if p.get('response_format', 'wav') != 'wav':
                 raise ValueError('本软件兼容接口当前输出WAV；response_format请设为wav')
             j = jobs.create({'text': p.get('input') or p.get('text', ''), 'profile_id': requested,
                              'language': p.get('language', 'zh'), 'kind': 'preview',
                              'instruct': p.get('instructions', ''), 'gap_ms': 0})
             deadline = time.monotonic() + 600
-            while jobs.jobs[j['id']]['status'] in ('queued', 'running', 'merging') and time.monotonic() < deadline:
+            while jobs.snapshot(j['id'])['status'] in ('queued', 'running', 'merging') and time.monotonic() < deadline:
                 time.sleep(.1)
-            result = jobs.jobs[j['id']]
+            result = jobs.snapshot(j['id'])
             if result['status'] == 'completed':
                 if len(result['outputs']) != 1:
                     self.send_json(409, {'error': '请求产生多章音频，请使用异步jobs接口', 'job_id': j['id']})
@@ -222,13 +222,13 @@ class Handler(BaseHTTPRequestHandler):
                                {'error': result['error'] or '合成尚未完成，可继续查询status', 'job_id': j['id']})
         elif method == 'GET' and path == '/v1/models':
             self.send_json(200, {'object': 'list', 'data': [{'id': p['id'], 'object': 'model', 'owned_by': 'local'}
-                           for p in settings.value['profiles'] if p['kind'] != 'translation']})
+                           for p in settings.get('profiles') if p['kind'] != 'translation']})
         elif method == 'POST' and path in ('/api/restart', '/api/shutdown'):
             if self.client_address[0] not in ('127.0.0.1', '::1'):
                 self.send_json(403, {'error': '请在服务电脑上重启或停止软件'})
                 return
             self.server.restart = path == '/api/restart'
-            self.send_json(200, {'ok': True, 'network': settings.value['network']})
+            self.send_json(200, {'ok': True, 'network': settings.get('network')})
             threading.Thread(target=self.server.shutdown, daemon=True).start()
         else:
             self.send_json(404, {'error': '接口不存在'})
@@ -270,7 +270,7 @@ def serve(args, settings):
     jobs = Jobs(settings)
     try:
         while True:
-            net = settings.value['network']
+            net = settings.get('network')
             try:
                 server = Server((net['host'], net['port'] if args.port is None else args.port), Handler)
             except OSError:
@@ -285,11 +285,11 @@ def serve(args, settings):
             print('\n文本转有声书 ' + VERSION, flush=True)
             print('软件：' + str(HOME), flush=True)
             print('界面：' + url, flush=True)
-            print('访问令牌：' + settings.value['token'], flush=True)
+            print('访问令牌：' + settings.get('token'), flush=True)
             print('监听：' + str(server.server_address) + '；关闭此窗口可停止服务。', flush=True)
             print('本地模型首次生成时加载；未加载不代表正在CPU推理。', flush=True)
             if args.open:
-                webbrowser.open(url + '#token=' + settings.value['token'])
+                webbrowser.open(url + '#token=' + settings.get('token'))
             try:
                 server.serve_forever(poll_interval=.3)
             finally:
