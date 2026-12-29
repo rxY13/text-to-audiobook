@@ -1,8 +1,43 @@
 # 文本转有声书 · Text to Audiobook
 
-**把一篇文本拆成章节，排队生成音频，最后下载一本有声书。** Python 服务保存任务和进度，网页界面与 Java 17 客户端都能提交、查询和导出任务。
+[![GitHub Actions](https://github.com/rxY13/text-to-audiobook/actions/workflows/ci.yml/badge.svg?branch=fix%2Fgemini-audit-20261227&event=push)](https://github.com/rxY13/text-to-audiobook/actions/workflows/ci.yml?query=branch%3Afix%2Fgemini-audit-20261227)
 
-默认的 `demo-tone` 只生成短提示音，用它就能检查分章、排队和下载。无需 GPU、模型、付费接口或额外 Python 包。要生成人声，请另看[模型接入](docs/providers.md)。
+长文本生成音频可能跨越多次连接和服务重启。网页和 Java 客户端用任务 ID 跟踪进度，恢复时复用已完成段落，最后按章导出 WAV 和原文。
+
+**零模型体验**　在仓库根目录执行 `python app/server.py --open`。默认 `demo-tone` 生成短提示音，无需 GPU 或额外 Python 包。生成人声请看[模型接入](docs/providers.md)。
+
+[测试](#测试) · [工程基准](docs/BENCHMARK.md) · [设计说明](docs/design.md)
+
+## 从提交到归档
+
+```mermaid
+flowchart LR
+    A[网页或 Java CLI] --> B[Python HTTP 服务]
+    B --> C[去重并落盘]
+    C --> D[单进程任务队列]
+    D --> E[逐段生成 WAV]
+    E --> F[按章合并与 ZIP 归档]
+    E --> G[磁盘检查点]
+    G -->|重启后暂停| H[用户确认继续]
+    H --> D
+```
+
+- **并发提交。** [任务引擎](app/core.py)在进程内加锁，入队前持久化幂等键和请求摘要。同键同内容返回原任务，改动正文则拒绝。
+- **崩溃恢复。** 分段文件先写临时文件再替换。重启后校验已有进度，用户继续时复用有效段落。合并完成后才提供最终归档。
+- **统一音频格式。** [音频适配器](app/adapters.py)以 Float32 解码，拒绝空数据和非有限值，混合为单声道，必要时重采样并限幅，最终写出 24 kHz PCM16 WAV。
+
+## 本机实测
+
+Windows 11 · i7-12650H · Python 3.13.5 · 单进程与本地文件存储，无外部数据库
+
+| 场景 | 样本 | 观测结果 |
+|---|---|---|
+| 中英分章断句 | 每本 234,892 字符，重复 10 次 | 约 399 万字符/秒，每本 100 章、1,500 段 |
+| 同键提交 | 16 线程 | 16 次响应指向同一个任务 |
+| 进程异常退出 | 第 4 段中断 | 重启后 43.88 ms 识别 3/12 进度，继续后完成 12/12 |
+| HTTP Range 读取 | 100 次串行请求，每次 4 KiB | P95 24.07 ms，全部返回 206 且字节一致 |
+
+字符吞吐只计文本切分。恢复与下载使用提示音，无法推算人声合成速度。安装 NumPy 和 SoundFile 后执行 `python -X utf8 tests/benchmark.py`。[查看复现环境与计时边界](docs/BENCHMARK.md)。
 
 仓库名为 `text-to-audiobook`。为兼容已有脚本，Java 包名、`SuisenClient`、`suisen.jar`、`SUISEN_*` 环境变量及会话 Cookie 沿用原标识，命令和 API 不变。
 
@@ -98,7 +133,7 @@ flowchart LR
 
 ```bash
 python -m pip install numpy soundfile
-node tests/web.test.cjs
+node --test tests/web.test.cjs
 python -m unittest discover -s tests -v
 mvn -f java-client/pom.xml verify
 python tests/java_e2e.py
